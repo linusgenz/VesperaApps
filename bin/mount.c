@@ -56,7 +56,7 @@ static void parse_options(const char* optstr, uint64_t* flags) {
     strncpy(buf, optstr, sizeof(buf) - 1);
     buf[sizeof(buf) - 1] = '\0';
 
-    char* tok = strtok(buf, ',');
+    char* tok = strtok(buf, ",");
 
     while (tok) {
         if (strcmp(tok, "ro") == 0) {
@@ -77,7 +77,7 @@ static void parse_options(const char* optstr, uint64_t* flags) {
             printf("mount: unknown option '%s'\n", tok);
         }
 
-        tok = strtok(NULL, ',');
+        tok = strtok(NULL, ",");
     }
 }
 

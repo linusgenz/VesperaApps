@@ -36,8 +36,8 @@ int main(void) {
 
     printf("battery-monitor: listening for power events...\n");
 
-    struct pollhdl fds[] = {
-        { .hdl = HANDLE_VBUS, .events = POLLIN }
+    struct pollfd fds[] = {
+        { .fd = 3, .events = POLLIN }
     };
 
     while (1) {

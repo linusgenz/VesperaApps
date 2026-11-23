@@ -1,0 +1,50 @@
+// crepusculum_wayland.h
+// VesperaOS - operating system for the x86_64 architecture
+//
+// Copyright (c) 2026 Linus Genz <linuslinuxgenz@gmail.com>
+//
+// Created by Linus Genz on 28.09.26.
+//
+// This file is part of VesperaOS.
+//
+// VesperaOS is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// VesperaOS is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with VesperaOS. If not, see <https://www.gnu.org/licenses/>.
+#ifndef VESPERAOS_CREPUSCULUM_WAYLAND_H
+#define VESPERAOS_CREPUSCULUM_WAYLAND_H
+
+#define SEAT_VERSION 5
+#define OUTPUT_VERSION 4
+
+void seat_pointer_motion(void);
+
+void seat_pointer_buttons(uint8_t changed, uint8_t now);
+
+void ptr_clear_focus(void);
+
+void seat_pointer_refocus(void);
+
+void ptr_window_gone(const crep_window_t* w);
+
+void wl_seat_bind(struct wl_client* client, void* data, uint32_t version, uint32_t id);
+
+void wl_compositor_bind(struct wl_client* client, void* data, uint32_t version, uint32_t id);
+
+void wl_output_bind(struct wl_client* client, void* data, uint32_t version, uint32_t id);
+
+void wayland_send_frame_callbacks(void);
+
+void wayland_frame_callbacks_detach(crep_window_t* w);
+
+bool crep_dmabuf_init(struct wl_display* display);
+
+#endif //VESPERAOS_CREPUSCULUM_WAYLAND_H

@@ -182,10 +182,10 @@ static int parse_mode(const char* modestr, uint16_t* mode) {
     strncpy(buf, modestr, sizeof(buf) - 1);
     buf[sizeof(buf) - 1] = '\0';
 
-    char* tok = strtok(buf, ',');
+    char* tok = strtok(buf, ",");
     while (tok) {
         if (apply_symbolic_clause(tok, mode) < 0) return -1;
-        tok = strtok(NULL, ',');
+        tok = strtok(NULL, ",");
     }
     return 0;
 }

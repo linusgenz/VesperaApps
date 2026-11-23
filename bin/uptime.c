@@ -25,14 +25,16 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "fcntl.h"
 #include "fflags.h"
 #include "stdio.h"
+#include "unistd.h"
 
 #define UPTIME_DEVICE "/dev/uptime"
 
 int main(int argc, char** argv)
 {
-    HANDLE hdl = open("/dev/uptime", O_RDONLY);
+    FILE_HANDLE hdl = open("/dev/uptime", O_RDONLY);
     if (hdl < 0)
     {
         printf("uptime: cannot open /dev/uptime (hdl=%lld)\n", (long long)hdl);

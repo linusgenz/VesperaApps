@@ -46,19 +46,19 @@ int main(int argc, char** argv) {
     }
 
     char cwd[MAX_PATH];
-    int64_t result = getcwd(cwd, sizeof(cwd));
+    char* result = getcwd(cwd, sizeof(cwd));
 
-    if (result < 0) {
-        switch ((int)result) {
-            case -EACCES:
-                printf("pwd: cannot read current directory: Permission denied\n");
-                break;
-            case -ENOENT:
-                printf("pwd: current directory has been unlinked\n");
-                break;
-            default:
-                printf("pwd: cannot get current directory: %s\n", strerror((int)result));
-                break;
+    if (result == NULL) {
+        switch (errno) {
+        case EACCES:
+            printf("pwd: cannot read current directory: Permission denied\n");
+            break;
+        case ENOENT:
+            printf("pwd: current directory has been unlinked\n");
+            break;
+        default:
+            printf("pwd: cannot get current directory: %s\n", strerror(errno));
+            break;
         }
         return 1;
     }

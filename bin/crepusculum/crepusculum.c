@@ -925,6 +925,8 @@ static void composite_frame(void) {
     g_comp.prev_mx = g_comp.mx;
     g_comp.prev_my = g_comp.my;
 
+    CHRONOS_CP_PHASE("crep.comp", "sw_compose_end");
+
     fb_blit_t blit = {
         .pixels = &g_comp.backbuf[dr_y * (uint32_t)sw + dr_x],
         .src_stride = (uint32_t)sw,
@@ -935,7 +937,9 @@ static void composite_frame(void) {
         .height = dr_h,
     };
     ioctl(g_comp.fb, FB_IOCTL_BLIT, &blit);
+    CHRONOS_CP_PHASE("crep.comp", "fb_blit_end");
     ioctl(g_comp.fb, FB_IOCTL_PRESENT, NULL);
+    CHRONOS_CP_PHASE("crep.comp", "fb_present_end");
 
     dirty_reset();
     g_comp.needs_present = false;
@@ -1485,6 +1489,10 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    if (!crep_dmabuf_init(g_comp.wl_display)) {
+        printf("[crep] dmabuf not available, SHM only\n");
+    }
+
     g_comp.wl_loop = wl_display_get_event_loop(g_comp.wl_display);
     g_comp.wl_fd = wl_event_loop_get_fd(g_comp.wl_loop);
 
@@ -1519,8 +1527,10 @@ int main(int argc, char* argv[]) {
         .bg_realm = 1
     };
 
-#define TEST_CLIENT_BINARY "/bin/wayland-egl-client"
-    const char* argv1[] = { TEST_CLIENT_BINARY, NULL };
+    printf("chdir: %d\n", chdir("/bin"));
+
+#define TEST_CLIENT_BINARY "./classicube"
+    const char* argv1[] = { TEST_CLIENT_BINARY, "--singleplayer", NULL };
     const char* envp[] = {
         "PATH=/bin",
         "WAYLAND_DISPLAY=" WAYLAND_SOCKET_PATH,
@@ -1590,13 +1600,19 @@ int main(int argc, char* argv[]) {
             g_comp.needs_present = true;
         }
 
+        CHRONOS_CP_PHASE("crep.loop", "wl_dispatch_begin");
         wl_event_loop_dispatch(g_comp.wl_loop, 0);
+        CHRONOS_CP_PHASE("crep.loop", "wl_dispatch_end");
 
         xdg_wm_base_ping_tick();
 
         seat_pointer_refocus();
 
-        if (g_comp.needs_present) composite_frame();
+        if (g_comp.needs_present) {
+            CHRONOS_CP_PHASE("crep.loop", "composite_begin");
+            composite_frame();
+            CHRONOS_CP_PHASE("crep.loop", "composite_end");
+        }
 
         wayland_send_frame_callbacks();
 

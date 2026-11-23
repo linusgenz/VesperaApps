@@ -77,7 +77,7 @@ static void format_mode(uint16_t mode, char* buf) {
 }
 
 static int list_dir(const char* path, int long_fmt, int classify, int show_all) {
-    DIR_HANDLE hdl = opendir(path);
+    DIR_HANDLE hdl = vopendir(path);
     if ((int64_t)hdl < 0) {
         if (hdl == -ENOENT)
             printf("ls: cannot access '%s': No such file or directory\n", path);
@@ -93,14 +93,14 @@ static int list_dir(const char* path, int long_fmt, int classify, int show_all) 
     }
 
     dirent_t ent;
-    while (readdir(hdl, &ent) > 0) {
+    while (vreaddir(hdl, &ent) > 0) {
         // Skip hidden files unless -a
-        if (!show_all && ent.name[0] == '.') continue;
+        if (!show_all && ent.d_name[0] == '.') continue;
 
         const char* color = "\033[0m";
         const char* indicator = "";
 
-        switch (ent.type) {
+        switch (ent.d_type) {
             case DT_DIR:
                 color = "\033[38;2;66;117;245m";
                 if (classify) indicator = "/";
@@ -109,14 +109,14 @@ static int list_dir(const char* path, int long_fmt, int classify, int show_all) 
                 color = "\033[38;2;66;245;81m";
                 if (classify) indicator = "*";
                 break;
-            case DT_SYMLINK:
+            case DT_LNK:
                 color = "\033[1;36m";
                 if (classify) indicator = "@";
                 break;
-            case DT_BLOCKDEV:
+            case DT_BLK:
                 color = "\033[38;2;100;200;255m";
                 break;
-            case DT_CHARDEV:
+            case DT_CHR:
                 color = "\033[38;2;245;212;8m";
                 break;
             default:
@@ -124,46 +124,46 @@ static int list_dir(const char* path, int long_fmt, int classify, int show_all) 
         }
 
         if (!long_fmt) {
-            printf("%s%s%s\033[0m ", color, ent.name, indicator);
+            printf("%s%s%s\033[0m ", color, ent.d_name, indicator);
             continue;
         }
 
         // Long format: stat for size and flags
         char full_path[MAX_PATH];
         if (strcmp(path, "/") == 0)
-            snprintf(full_path, sizeof(full_path), "/%s", ent.name);
+            snprintf(full_path, sizeof(full_path), "/%s", ent.d_name);
         else
-            snprintf(full_path, sizeof(full_path), "%s/%s", path, ent.name);
+            snprintf(full_path, sizeof(full_path), "%s/%s", path, ent.d_name);
 
-        vespera_stat_t st;
+        struct stat st;
         int has_stat = (sys_stat((uint64_t)full_path, (uint64_t)&st, 0, 0, 0, 0) == 0);
 
         char type_char = '-';
-        switch (ent.type) {
+        switch (ent.d_type) {
             case DT_DIR:      type_char = 'd'; break;
-            case DT_CHARDEV:  type_char = 'c'; break;
-            case DT_BLOCKDEV: type_char = 'b'; break;
-            case DT_SYMLINK:  type_char = 'l'; break;
+            case DT_CHR:  type_char = 'c'; break;
+            case DT_BLK: type_char = 'b'; break;
+            case DT_LNK:  type_char = 'l'; break;
             default:          type_char = '-'; break;
         }
 
         char mode_buf[11] = "----------";
         if (has_stat) {
-            format_mode(st.mode, mode_buf);
+            format_mode(st.st_mode, mode_buf);
         }
 
 
         char size_buf[16] = "     -";
         if (has_stat)
-            format_size(st.size, size_buf, sizeof(size_buf));
+            format_size(st.st_size, size_buf, sizeof(size_buf));
 
         char time_buf[32] = "???";
 
         if (has_stat) {
-            strftime_unix(time_buf, sizeof(time_buf), "%b %e %H:%M", st.mtime);
+            strftime_unix(time_buf, sizeof(time_buf), "%b %e %H:%M", st.st_mtim.tv_sec);
         }
 
-        u32 links = has_stat ? st.links_count : 1;
+        u32 links = has_stat ? st.st_nlink : 1;
 
         printf("%s %2u %6s %12s %s%s%s\033[0m\n",
                mode_buf,
@@ -171,13 +171,13 @@ static int list_dir(const char* path, int long_fmt, int classify, int show_all) 
                size_buf,
                time_buf,
                color,
-               ent.name,
+               ent.d_name,
                indicator);
     }
 
     if (!long_fmt) putchar('\n');
 
-    closedir(hdl);
+    vclosedir(hdl);
     return 0;
 }
 

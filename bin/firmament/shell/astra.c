@@ -180,7 +180,7 @@ static const char *icon_path_store(const char *name) {
  * ------------------------------------------------------------------------- */
 
 int desktop_astra_load(void) {
-    DIR_HANDLE dir = opendir(ASTRA_DIR);
+    DIR_HANDLE dir = vopendir(ASTRA_DIR);
     if (!dir) {
         printf("astra: cannot open %s\n", ASTRA_DIR);
         return -1;
@@ -189,8 +189,8 @@ int desktop_astra_load(void) {
     int loaded = 0;
     dirent_t ent;
 
-    while ((readdir(dir, &ent)) != 0) {
-        const char *fname = ent.name;
+    while ((vreaddir(dir, &ent)) != 0) {
+        const char *fname = ent.d_name;
         size_t flen = strlen(fname);
         size_t extlen = strlen(ASTRA_EXT);
         if (flen <= extlen || strcmp(fname + flen - extlen, ASTRA_EXT) != 0) continue;
@@ -236,7 +236,7 @@ int desktop_astra_load(void) {
         loaded++;
     }
 
-    closedir(dir);
+    vclosedir(dir);
     printf("astra: loaded %d icon(s) from %s\n", loaded, ASTRA_ICON_DIR);
     return loaded;
 }

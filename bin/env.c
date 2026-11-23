@@ -181,7 +181,7 @@ static int run_env(int argc, char** argv) {
     }
 
     int status = 0;
-    wait_realm(rid, &status);
+    wait_realm(rid, &status, 0);
     return status;
 }
 

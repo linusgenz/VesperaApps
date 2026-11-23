@@ -146,7 +146,7 @@ static void format_perm(uint16_t mode, char* buf) {
 }
 
 static void show_stat(const char* path) {
-    vespera_stat_t st;
+    struct stat st;
     int64_t rc = sys_stat((uint64_t)path, (uint64_t)&st, 0, 0, 0, 0);
 
     if (rc < 0) {
@@ -164,58 +164,58 @@ static void show_stat(const char* path) {
         return;
     }
 
-    const char* tcolor = type_color(st.node_type, st.flags);
+    const char* tcolor = type_color(st.v_node_type, st.v_flags);
     char human[32];
-    format_size_human(st.size, human, sizeof(human));
+    format_size_human(st.st_size, human, sizeof(human));
 
     printf("  %s%s%s\n\n", C_BOLD, path, C_RESET);
-    printf("  %-18s%s%s%s\n", "Type:", tcolor, type_name(st.node_type, st.flags), C_RESET);
+    printf("  %-18s%s%s%s\n", "Type:", tcolor, type_name(st.v_node_type, st.v_flags), C_RESET);
 
-    printf("  %-18s%llu bytes", "Size:", (unsigned long long)st.size);
-    if (st.size >= 1024) printf("  %s(%s)%s", C_DIM, human, C_RESET);
+    printf("  %-18s%llu bytes", "Size:", (unsigned long long)st.st_size);
+    if (st.st_size >= 1024) printf("  %s(%s)%s", C_DIM, human, C_RESET);
     printf("\n");
 
-    if (st.blocks > 0) {
-        printf("  %-18s%llu", "Blocks:", (unsigned long long)st.blocks);
-        printf("  %s(block size: %u bytes)%s\n", C_DIM, st.block_size, C_RESET);
+    if (st.st_blocks > 0) {
+        printf("  %-18s%llu", "Blocks:", (unsigned long long)st.st_blocks);
+        printf("  %s(block size: %u bytes)%s\n", C_DIM, st.st_blksize, C_RESET);
     }
 
-    if (st.inode_id != 0) printf("  %-18s%s0x%08llX%s\n", "Inode:", C_YELLOW, (unsigned long long)st.inode_id, C_RESET);
+    if (st.st_ino != 0) printf("  %-18s%s0x%08llX%s\n", "Inode:", C_YELLOW, (unsigned long long)st.st_ino, C_RESET);
 
-    if (st.dev_id != 0) printf("  %-18s%u\n", "Device ID:", st.dev_id);
+    if (st.st_dev != 0) printf("  %-18s%u\n", "Device ID:", st.st_dev);
 
-    if (st.mode != 0) {
+    if (st.st_mode != 0) {
         char perm[11];
-        format_perm(st.mode, perm);
-        printf("  %-18s%s  %s(0%04o)%s\n", "Permissions:", perm, C_DIM, st.mode, C_RESET);
+        format_perm(st.st_mode, perm);
+        printf("  %-18s%s  %s(0%04o)%s\n", "Permissions:", perm, C_DIM, st.st_mode, C_RESET);
     }
 
-    if (st.links_count != 0) printf("  %-18s%u\n", "Links:", st.links_count);
+    if (st.st_nlink != 0) printf("  %-18s%u\n", "Links:", st.st_nlink);
 
-    if (st.uid != 0 || st.gid != 0) printf("  %-18s%u:%u\n", "UID:GID:", st.uid, st.gid);
-
-    if (st.atime || st.mtime || st.ctime || st.crtime) {
+    if (st.st_uid != 0 || st.st_gid != 0) printf("  %-18s%u:%u\n", "UID:GID:", st.st_uid, st.st_gid);
+/*
+    if (st.st_atim.tv_sec || st.st_mtim || st.st_ctim || st.v_crtime) {
         printf("\n");
         char tbuf[32];
-        if (st.crtime) {
-            format_unix_time(st.crtime, tbuf, sizeof(tbuf));
+        if (st.v_crtime) {
+            format_unix_time(st.v_crtime, tbuf, sizeof(tbuf));
             printf("  %-18s%s\n", "Created:", tbuf);
         }
-        if (st.mtime) {
-            format_unix_time(st.mtime, tbuf, sizeof(tbuf));
+        if (st.st_mtime) {
+            format_unix_time(st.st_mtime, tbuf, sizeof(tbuf));
             printf("  %-18s%s\n", "Modified:", tbuf);
         }
-        if (st.atime) {
-            format_unix_time(st.atime, tbuf, sizeof(tbuf));
+        if (st.st_atime) {
+            format_unix_time(st.st_atime, tbuf, sizeof(tbuf));
             printf("  %-18s%s\n", "Accessed:", tbuf);
         }
-        if (st.ctime) {
-            format_unix_time(st.ctime, tbuf, sizeof(tbuf));
+        if (st.st_ctime) {
+            format_unix_time(st.st_ctime, tbuf, sizeof(tbuf));
             printf("  %-18s%s\n", "Changed:", tbuf);
         }
     }
-
-    print_flags(st.flags);
+*/
+    print_flags(st.v_flags);
 }
 
 static void usage(void) {

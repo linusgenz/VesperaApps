@@ -27,6 +27,8 @@
 #include <string.h>
 #include <sysstd.h>
 
+#include "sys/stat.h"
+
 static void usage(void) {
     puts("Usage: mkdir [DIRECTORY]...");
     puts("Create the DIRECTORY(ies), if they do not already exist.");
@@ -49,7 +51,7 @@ int main(int argc, char** argv) {
 
     for (int i = 1; i < argc; i++) {
         const char* path = argv[i];
-        int64_t res = create(path, C_DIR);
+        int64_t res = mkdir(path, S_IRWXU | S_IRWXG | S_IRWXO);
 
         if (res < 0) {
             switch ((int)res) {

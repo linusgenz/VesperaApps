@@ -26,6 +26,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "fcntl.h"
+#include "../../VesperaOS/userspace/lib/include/unistd.h"
+
 static void usage(void) {
     puts("Usage: touch [FILE]...");
     puts("Update the access and modification times of each FILE to the current time.");

@@ -74,25 +74,17 @@ static void firmament_process_global_events(const vbus_header_t *hdr, const vbus
         taskbar_remove_window(payload->closed.window_id);
 
     } else if (strcmp(hdr->member, VBUS_DISP_WINDOW_MINIMIZED) == 0) {
-        // Setzt den Button optisch auf "minimiert" (z.B. ausgegraut)
         taskbar_set_minimized(payload->minimized.window_id, true);
-        // HINWEIS: Kein taskbar_clear_focused() mehr hier!
-        // Der Server schickt gleich danach eh ein WINDOW_FOCUSED mit ID 0 oder der neuen ID.
 
     } else if (strcmp(hdr->member, VBUS_DISP_WINDOW_RESTORED) == 0) {
-        // Setzt den Button optisch wieder auf den Normalzustand
         taskbar_set_minimized(payload->restored.window_id, false);
 
     } else if (strcmp(hdr->member, VBUS_DISP_WINDOW_FOCUSED) == 0) {
-        // Das ist das zentrale Event für das optische Highlighten!
         uint32_t new_focused_id = payload->focused.window_id;
 
         if (new_focused_id == 0) {
-            // Keine App hat mehr Fokus (z.B. Desktop angeklickt oder alles minimiert)
             taskbar_clear_focused();
         } else {
-            // Setzt das optische Highlight (z.B. blauer Rahmen/Hintergrund) auf das neue Fenster.
-            // Deine taskbar_set_focused() Funktion sollte intern den alten Fokus automatisch löschen.
             taskbar_set_focused(new_focused_id);
         }
     }

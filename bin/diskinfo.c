@@ -222,7 +222,7 @@ static void inspect_device(const char* dev_path) {
     print_separator();
     printf("\n");
 
-    int64_t handle = open(dev_path, O_RDONLY);
+    int64_t handle = vopen(dev_path, O_RDONLY);
     if (handle < 0) {
         printf("  Cannot open device (error %ld)\n", handle);
         return;
@@ -234,7 +234,7 @@ static void inspect_device(const char* dev_path) {
     int64_t rc = ioctl((uint64_t)handle, IOCTL_SMART_GET_COMMON, &common);
     if (rc < 0) {
         printf("  No SMART support detected for this device. (error=%ld)\n", rc);
-        close(handle);
+        vclose(handle);
         return;
     }
 
@@ -257,7 +257,7 @@ static void inspect_device(const char* dev_path) {
         }
     }
 
-    close(handle);
+    vclose(handle);
     puts("\n");
 }
 

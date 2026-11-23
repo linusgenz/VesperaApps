@@ -49,7 +49,7 @@ int main(int argc, char** argv) {
     const char* src_path = argv[1];
     const char* dst_path = argv[2];
 
-    FILE_HANDLE src = open(src_path, O_RDONLY);
+    FILE_HANDLE src = vopen(src_path, O_RDONLY);
     if (src < 0) {
         if (src == -ENOENT)
             printf("cp: cannot stat '%s': No such file or directory\n", src_path);
@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    FILE_HANDLE dst = open(dst_path, O_WRONLY | O_CREAT | O_TRUNC);
+    FILE_HANDLE dst = vopen(dst_path, O_WRONLY | O_CREAT | O_TRUNC);
     if (dst < 0) {
         if (dst == -EACCES)
             printf("cp: cannot create '%s': Permission denied\n", dst_path);
@@ -68,31 +68,31 @@ int main(int argc, char** argv) {
             printf("cp: cannot create '%s': Read-only filesystem\n", dst_path);
         else
             printf("cp: cannot create '%s': %s\n", dst_path, strerror((int)dst));
-        close(src);
+        vclose(src);
         return 1;
     }
 
     char buffer[BUFSIZE];
     ssize_t bytes;
 
-    while ((bytes = read(src, buffer, sizeof(buffer))) > 0) {
-        ssize_t written = write(dst, buffer, bytes);
+    while ((bytes = vread(src, buffer, sizeof(buffer))) > 0) {
+        ssize_t written = vwrite(dst, buffer, bytes);
         if (written != bytes) {
             printf("cp: write error: %s\n", strerror((int)written));
-            close(src);
-            close(dst);
+            vclose(src);
+            vclose(dst);
             return 1;
         }
     }
 
     if (bytes < 0) {
         printf("cp: read error: %s\n", strerror((int)bytes));
-        close(src);
-        close(dst);
+        vclose(src);
+        vclose(dst);
         return 1;
     }
 
-    close(src);
-    close(dst);
+    vclose(src);
+    vclose(dst);
     return 0;
 }

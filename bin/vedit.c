@@ -30,6 +30,8 @@
 #include <string.h>
 #include <termios.h>
 
+#include "fcntl.h"
+#include "unistd.h"
 #include "vespera/handles.h"
 
 static inline int tty_has_input(int timeout_ms) {
@@ -893,7 +895,7 @@ static void file_load(const char* path) {
     for (int i = 0; i < E.nlines; i++) free(E.lines[i].data);
     E.nlines = 0;
 
-    HANDLE hdl = open(path, O_RDONLY);
+    FILE_HANDLE hdl = open(path, O_RDONLY);
     if (hdl < 0) {
         buf_insert_line(0, "", 0);
         set_msg(false, "New file");

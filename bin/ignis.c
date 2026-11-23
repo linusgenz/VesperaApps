@@ -126,8 +126,8 @@ int main(void) {
 
     open_battery_dev();
 
-    struct pollhdl hdls[1];
-    hdls[0].hdl = HANDLE_VBUS;
+    struct pollfd hdls[1];
+    hdls[0].fd = 3;
     hdls[0].events = POLLIN;
 
     unsigned tick = 0;

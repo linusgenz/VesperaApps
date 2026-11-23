@@ -33,6 +33,8 @@
 #include <vespera/dev/ioctl_framebuffer.h>
 #include <vespera/dev/meminfo.h>
 
+#include "fcntl.h"
+#include "../../VesperaOS/userspace/lib/include/unistd.h"
 #include "vespera/handles.h"
 
 #define RST   "\033[0m"
@@ -168,21 +170,21 @@ static void cpu_feats(uint64_t f, char *out, size_t n)
 
 static void list_block_devs(char *out, size_t n)
 {
-    const int64_t d = opendir("/dev/");
+    const int64_t d = vopendir("/dev/");
     if (d < 0) { snprintf(out, n, "unknown"); return; }
 
     out[0] = '\0';
     dirent_t ent;
     int first = 1, cnt = 0;
 
-    while (readdir(d, &ent) > 0 && cnt < 8) {
-        if (ent.type != DT_BLOCKDEV) continue;
+    while (vreaddir(d, &ent) > 0 && cnt < 8) {
+        if (ent.d_type != DT_BLK) continue;
         if (!first) strncat(out, ", ", n - strlen(out) - 1);
-        strncat(out, ent.name, n - strlen(out) - 1);
+        strncat(out, ent.d_name, n - strlen(out) - 1);
         first = 0;
         cnt++;
     }
-    closedir(d);
+    vclosedir(d);
 
     if (!out[0]) snprintf(out, n, "none");
 }
@@ -236,13 +238,13 @@ int main(void)
     memset(&fb, 0, sizeof(fb));
     int has_fb = 0;
     {
-        int64_t dd = opendir("/dev/");
+        int64_t dd = vopendir("/dev/");
         if (dd >= 0) {
             dirent_t ent;
-            while (readdir(dd, &ent) > 0) {
-                if (strncmp(ent.name, "fb", 2) != 0) continue;
+            while (vreaddir(dd, &ent) > 0) {
+                if (strncmp(ent.d_name, "fb", 2) != 0) continue;
                 char path[64];
-                snprintf(path, sizeof(path), "/dev/%s", ent.name);
+                snprintf(path, sizeof(path), "/dev/%s", ent.d_name);
                 int64_t hf = open(path, O_RDONLY);
                 if (hf >= 0) {
                     has_fb = (ioctl((uint64_t)hf,
@@ -251,7 +253,7 @@ int main(void)
                 }
                 break;
             }
-            closedir(dd);
+            vclosedir(dd);
         }
     }
 

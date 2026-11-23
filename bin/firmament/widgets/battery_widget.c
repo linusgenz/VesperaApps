@@ -51,11 +51,11 @@ static int battery_read_status(int index, battery_status_t *out) {
     char path[32];
     snprintf(path, sizeof(path), "/dev/bat%d", index);
 
-    HANDLE hdl = open(path, O_RDONLY);
+    FILE_HANDLE hdl = vopen(path, O_RDONLY);
     if (hdl < 0) return -1;
 
     int rc = ioctl(hdl, IOCTL_BAT_GET_STATUS, out);
-    close(hdl);
+    vclose(hdl);
 
     return (rc < 0) ? -1 : 0;
 }

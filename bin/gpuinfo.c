@@ -41,7 +41,7 @@ int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
 
-    HANDLE hdl = open("/dev/gpu", O_RDONLY);
+    FILE_HANDLE hdl = vopen("/dev/gpu", O_RDONLY);
     if (hdl < 0) {
         puts("Failed to open /dev/gpu");
         return 1;
@@ -51,11 +51,11 @@ int main(int argc, char** argv) {
     long n = ioctl(hdl, IOCTL_DEVINFO_GET_ALL, &info);
     if (n < 0) {
         printf("Failed to get GPU info: %s", strerror(n));
-        close(hdl);
+        vclose(hdl);
         return 1;
     }
 
-    close(hdl);
+    vclose(hdl);
 
     puts("GPU Information");
     puts("─────────────────────────");

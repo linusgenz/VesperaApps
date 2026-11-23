@@ -36,12 +36,12 @@
 static stella_widget_t g_topbar = NULL;
 
 static int battery_get_count(void) {
-    HANDLE hdl = open("/dev/power", O_RDONLY);
+    FILE_HANDLE hdl = vopen("/dev/power", O_RDONLY);
     if (hdl < 0) return 0;
 
     uint32_t count = 0;
     if (ioctl(hdl, IOCTL_POWER_GET_COUNT, &count) < 0) count = 0;
-    close(hdl);
+    vclose(hdl);
 
     if (count > 3) count = 3;
     return (int)count;

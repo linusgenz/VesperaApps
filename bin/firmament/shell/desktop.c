@@ -31,6 +31,8 @@
 #include "../theme/theme.h"
 #include "astra.h"
 
+#define DESKTOP_WALLPAPER_PATH "/usr/share/wallpapers/default.png"
+
 static stella_widget_t g_screen = NULL;
 static stella_widget_t g_wallpaper = NULL;    /* Solid base layer          */
 static stella_widget_t g_dusk_overlay = NULL; /* Dusk gradient on top      */
@@ -48,7 +50,7 @@ static void wallpaper_build(stella_widget_t screen);
 static void content_area_build(stella_widget_t screen);
 static void icon_grid_build(void);
 static void icon_btn_build(stella_widget_t parent, int idx);
-static void icon_click_cb(stella_widget_t widget, void *user_data);
+static void icon_click_cb(stella_widget_t widget, void* user_data);
 
 void desktop_create(stella_widget_t screen) {
     g_screen = screen;
@@ -66,7 +68,7 @@ stella_widget_t desktop_get_content_area(void) {
     return g_content_area;
 }
 
-bool desktop_add_icon(const desktop_icon_t *icon) {
+bool desktop_add_icon(const desktop_icon_t* icon) {
     if (!icon || g_icon_count >= DESKTOP_ICON_MAX) return false;
 
     g_icons[g_icon_count++] = *icon;
@@ -86,7 +88,7 @@ void desktop_clear_icons(void) {
 }
 
 static void wallpaper_build(stella_widget_t screen) {
-    /* --- Base layer ----------------------------------------------------- */
+    /* --- Base layer (solid colour fallback) ----------------------------- */
     g_wallpaper = stella_container_create(screen);
     stella_widget_set_size(g_wallpaper, STELLA_SIZE_FULL, STELLA_SIZE_FULL);
     stella_widget_set_pos(g_wallpaper, 0, 0);
@@ -95,17 +97,29 @@ static void wallpaper_build(stella_widget_t screen) {
     stella_widget_set_radius(g_wallpaper, 0);
     stella_widget_set_pad_all(g_wallpaper, 0);
 
+    /* --- Wallpaper image (hardcoded path, optional) --------------------- */
+    int32_t scr_w = stella_display_width();
+    int32_t scr_h = stella_display_height();
+
+    stella_widget_t wp_img = stella_image_create_from_path(
+        g_wallpaper, DESKTOP_WALLPAPER_PATH, scr_w, scr_h
+    );
+    if (wp_img) {
+        stella_widget_set_pos(wp_img, 0, 0);
+        return;
+    }
+
     /* --- Dusk gradient overlay ------------------------------------------ */
     g_dusk_overlay = stella_container_create(screen);
     stella_widget_set_size(g_dusk_overlay, STELLA_SIZE_FULL, STELLA_SIZE_FULL);
     stella_widget_set_pos(g_dusk_overlay, 0, 0);
     stella_widget_set_vertical_gradient(
         g_dusk_overlay,
-        VESPERA_COL(VESPERA_BG),        /* top colour                       */
-        VESPERA_COL(VESPERA_DUSK_WINE), /* bottom colour                    */
-        100,                            /* gradient begins at ~40 % height  */
-        255,                            /* fully blended at bottom edge     */
-        180                             /* overall opacity                  */
+        VESPERA_COL(VESPERA_BG),
+        VESPERA_COL(VESPERA_DUSK_WINE),
+        100,
+        255,
+        180
     );
     stella_widget_no_border(g_dusk_overlay);
     stella_widget_set_radius(g_dusk_overlay, 0);
@@ -171,7 +185,7 @@ static void icon_grid_build(void) {
  * ------------------------------------------------------------------------- */
 
 static void icon_btn_build(stella_widget_t parent, int idx) {
-    const desktop_icon_t *ic = &g_icons[idx];
+    const desktop_icon_t* ic = &g_icons[idx];
 
     /* Clickable wrapper */
     stella_widget_t wrap = stella_container_create(parent);
@@ -182,19 +196,19 @@ static void icon_btn_build(stella_widget_t parent, int idx) {
     stella_widget_set_radius(wrap, 6);
     stella_widget_flex_col(wrap, STELLA_FLEX_START, STELLA_FLEX_CENTER, STELLA_FLEX_CENTER);
     stella_widget_set_hover_bg(wrap, VESPERA_COL(VESPERA_BLUE), 40);
-    stella_widget_on_click(wrap, icon_click_cb, (void *)(intptr_t)idx);
+    stella_widget_on_click(wrap, icon_click_cb, (void*)(intptr_t)idx);
 
     /* Icon visual */
     if (ic->icon_src) {
         stella_widget_t img =
-            stella_image_create_from_path(wrap, (const char *)ic->icon_src, DESKTOP_ICON_SIZE, DESKTOP_ICON_SIZE);
+            stella_image_create_from_path(wrap, (const char*)ic->icon_src, DESKTOP_ICON_SIZE, DESKTOP_ICON_SIZE);
         if (img) {
             stella_widget_set_radius(img, 8);
         } else {
             goto fallback_box;
         }
     } else {
-    fallback_box:;
+fallback_box:;
         /* Coloured fallback box with first-letter glyph */
         stella_widget_t box = stella_container_create(wrap);
         stella_widget_set_size(box, DESKTOP_ICON_SIZE, DESKTOP_ICON_SIZE);
@@ -219,7 +233,7 @@ static void icon_btn_build(stella_widget_t parent, int idx) {
     stella_widget_set_pad_top(lbl, 3);
 }
 
-static void icon_click_cb(stella_widget_t widget, void *user_data) {
+static void icon_click_cb(stella_widget_t widget, void* user_data) {
     (void)widget;
     int idx = (int)(intptr_t)user_data;
     if (idx < 0 || idx >= g_icon_count) return;

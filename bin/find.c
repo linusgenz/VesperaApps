@@ -102,7 +102,7 @@ static void build_path(char* out, size_t out_size,
 static int do_find(const char* path, int depth, const find_opts_t* opts) {
     if (opts->max_depth >= 0 && depth > opts->max_depth) return 0;
 
-    DIR_HANDLE hdl = opendir(path);
+    DIR_HANDLE hdl = vopendir(path);
     if (hdl < 0) {
         if (hdl == -ENOENT)
             printf("find: '%s': No such file or directory\n", path);
@@ -115,26 +115,26 @@ static int do_find(const char* path, int depth, const find_opts_t* opts) {
     char full[MAX_PATH];
     int ret = 0;
 
-    while (readdir(hdl, &ent) > 0) {
+    while (vreaddir(hdl, &ent) > 0) {
         // Always skip . and ..
-        if (strcmp(ent.name, ".") == 0 || strcmp(ent.name, "..") == 0) continue;
+        if (strcmp(ent.d_name, ".") == 0 || strcmp(ent.d_name, "..") == 0) continue;
 
-        build_path(full, sizeof(full), path, ent.name);
+        build_path(full, sizeof(full), path, ent.d_name);
 
-        if (opts->type == TYPE_FILE && ent.type == DT_DIR)  goto recurse;
-        if (opts->type == TYPE_DIR  && ent.type != DT_DIR)  goto skip;
+        if (opts->type == TYPE_FILE && ent.d_type == DT_DIR)  goto recurse;
+        if (opts->type == TYPE_DIR  && ent.d_type != DT_DIR)  goto skip;
 
-        if (opts->name_pattern && !glob_match(opts->name_pattern, ent.name)) {
+        if (opts->name_pattern && !glob_match(opts->name_pattern, ent.d_name)) {
             goto recurse;
         }
 
-        if ((opts->min_size >= 0 || opts->max_size >= 0) && ent.type != DT_DIR) {
-            vespera_stat_t st;
+        if ((opts->min_size >= 0 || opts->max_size >= 0) && ent.d_type != DT_DIR) {
+            struct stat st;
             if (sys_stat((uint64_t)full, (uint64_t)&st, 0, 0, 0, 0) == 0) {
-                if (opts->min_size >= 0 && (int64_t)st.size <= opts->min_size) {
+                if (opts->min_size >= 0 && (int64_t)st.st_size <= opts->min_size) {
                     goto recurse;
                 }
-                if (opts->max_size >= 0 && (int64_t)st.size >= opts->max_size) {
+                if (opts->max_size >= 0 && (int64_t)st.st_size >= opts->max_size) {
                     goto recurse;
                 }
             }
@@ -147,7 +147,7 @@ static int do_find(const char* path, int depth, const find_opts_t* opts) {
         }
 
     recurse:
-        if (ent.type == DT_DIR) {
+        if (ent.d_type == DT_DIR) {
             ret |= do_find(full, depth + 1, opts);
         }
         continue;
@@ -156,7 +156,7 @@ static int do_find(const char* path, int depth, const find_opts_t* opts) {
         (void)0;
     }
 
-    closedir(hdl);
+    vclosedir(hdl);
     return ret;
 }
 

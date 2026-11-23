@@ -32,6 +32,8 @@
 #include <sys/wait.h>
 #include <fflags.h>
 #include <vespera/handles.h>
+
+#include "../../VesperaOS/userspace/lib/include/unistd.h"
 // ── limits ──────────────────────────────────────────────────────────────────
 
 #define SH_LINE_MAX  1024   // max characters per input line
@@ -373,7 +375,7 @@ static int sh_exec_cmd(cmd_t* cmd) {
     sys_tcsetpgrp(HANDLE_STDOUT, (uint64_t)rid, 0, 0, 0, 0);
 
     int status = 0;
-    wait_realm(rid, &status);
+    wait_realm(rid, &status, 0);
 
     int64_t my_id = get_realm_id();
     sys_tcsetpgrp(HANDLE_STDOUT, (uint64_t)my_id, 0, 0, 0, 0);

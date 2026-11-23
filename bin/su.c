@@ -176,7 +176,7 @@ int main(int argc, char** argv) {
         }
 
         int status;
-        wait_realm(r, &status);
+        wait_realm(r, &status, 0);
         return status;
     }
 
@@ -190,6 +190,6 @@ int main(int argc, char** argv) {
     }
 
     int status;
-    wait_realm(r, &status);
+    wait_realm(r, &status, 0);
     return status;
 }

@@ -26,7 +26,9 @@
 #include <sysstd.h>
 #include <vespera/dev/thermal.h>
 
-#include "vespera/fflags.h"
+#include "fcntl.h"
+#include "unistd.h"
+#include "vespera/fcntl.h"
 
 /// Writes an unsigned decimal integer into @p buf (null-terminated).
 /// @p buf must be at least 12 bytes.
@@ -83,7 +85,7 @@ const char* source_str(thermal_source_t src) {
 }
 
 int main() {
-    HANDLE hdl = open("/dev/thermal", O_RDONLY);
+    FILE_HANDLE hdl = open("/dev/thermal", O_RDONLY);
     if (hdl < 0) {
         puts("thermalinfo: cannot open /dev/thermal");
         return 1;

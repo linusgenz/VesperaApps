@@ -39,11 +39,12 @@
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <vbus.h>
-#include <vespera/fflags.h>
+#include <vespera/fcntl.h>
 
 #include "log_client.h"
 #include "termios.h"
 #include "time.h"
+#include "../../../VesperaOS/userspace/lib/include/unistd.h"
 
 typedef struct command {
     char* args[MAX_ARGS];
@@ -505,7 +506,7 @@ int execute_command(command_t* cmd) {
             } else {
                 sys_tcsetpgrp(HANDLE_STDOUT, (uint64_t)rid, 0, 0, 0, 0);
                 int status = 0;
-                wait_realm(rid, &status);
+                wait_realm(rid, &status, 0);
 
                 int64_t my_id = get_realm_id();
                 sys_tcsetpgrp(HANDLE_STDOUT, (uint64_t)my_id, 0, 0, 0, 0);

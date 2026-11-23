@@ -25,7 +25,7 @@
 
 #include "vespera/dev/ioctl_devinfo.h"
 #include "vespera/dev/ioctl_usb_device.h"
-#include "vespera/fflags.h"
+#include "vespera/fcntl.h"
 
 #define C_RESET   "\033[0m"
 #define C_BOLD    "\033[1m"
@@ -83,7 +83,7 @@ typedef struct {
 } UsbEntry;
 
 static int probe(const char* path, const char* name, UsbEntry* out) {
-    HANDLE fd = open(path, O_RDONLY);
+    FILE_HANDLE fd = vopen(path, O_RDONLY);
     if (fd < 0) {
         return 0;
     }
@@ -91,7 +91,7 @@ static int probe(const char* path, const char* name, UsbEntry* out) {
     memset(&usb, 0, sizeof(usb));
 
     if (ioctl(fd, IOCTL_USB_GET_DEVICE_INFO, &usb) != 0) {
-        close(fd);
+        vclose(fd);
         return 0;
     }
 
@@ -99,7 +99,7 @@ static int probe(const char* path, const char* name, UsbEntry* out) {
     memset(&info, 0, sizeof(info));
     ioctl(fd, IOCTL_DEVINFO_GET_ALL, &info);
 
-    close(fd);
+    vclose(fd);
 
     memset(out, 0, sizeof(*out));
     strncpy(out->dev_path, path,         sizeof(out->dev_path)  - 1);
@@ -295,7 +295,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    DIR_HANDLE dir = opendir(DEV_DIR);
+    DIR_HANDLE dir = vopendir(DEV_DIR);
     if (!dir) { printf("lsusb: cannot open " DEV_DIR); return 1; }
 
     UsbEntry* entries = (UsbEntry*)calloc(MAX_DEVICES, sizeof(UsbEntry));
@@ -303,15 +303,15 @@ int main(int argc, char* argv[]) {
 
     int count = 0;
     dirent_t de;
-    while ((0 != readdir(dir, &de)) && count < MAX_DEVICES) {
-        if (de.name[0] == '.') continue;
+    while ((0 != vreaddir(dir, &de)) && count < MAX_DEVICES) {
+        if (de.d_name[0] == '.') continue;
         char path[320];
-        snprintf(path, sizeof(path), "%s/%s", DEV_DIR, de.name);
-        if (probe(path, de.name, &entries[count])) {
+        snprintf(path, sizeof(path), "%s/%s", DEV_DIR, de.d_name);
+        if (probe(path, de.d_name, &entries[count])) {
             count++;
         }
     }
-    closedir(dir);
+    vclosedir(dir);
 
     if (count == 0) {
         printf("lsusb: no USB devices found\n");

@@ -32,16 +32,16 @@
 #include "stdint.h"
 
 int main(int argc, char **argv) {
-    FILE_HANDLE hdl = open("/dev/meminfo", O_RDONLY);
+    FILE_HANDLE hdl = vopen("/dev/meminfo", O_RDONLY);
     if (hdl < 0) {
         printf("memstat: cannot open /dev/meminfo (hdl=%lld)\n", (long long) hdl);
         return -1;
     }
 
     meminfo_t info;
-    ssize_t r = read(hdl, &info, sizeof(info));
+    ssize_t r = vread(hdl, &info, sizeof(info));
 
-    close(hdl);
+    vclose(hdl);
 
     if (r != sizeof(info)) {
         printf("memstat: failed to read meminfo (bytes=%lld)\n", (long long) r);
