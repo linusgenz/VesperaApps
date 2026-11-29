@@ -20,20 +20,15 @@
 // You should have received a copy of the GNU General Public License
 // along with VesperaOS. If not, see <https://www.gnu.org/licenses/>.
 
-/* --- Wayland: wl_surface ---------------------------------------------------
- * Ein wl_surface-Resource ist ab compositor_create_surface() verknuepft mit
- * genau einem crep_window_t-Slot (w->wl_surface_res). Der Slot selbst wird
- * aber erst in xdg_surface_get_toplevel() "scharf" (Groesse, SHM-Backing),
- * weil wir bis dahin weder Titel noch Groesse kennen. Bis dahin ist die
- * Surface "geparkt": angelegt, aber ohne crep_window_t.
- * -------------------------------------------------------------------- */
-
 #include "crepusculum.h"
+#include "crepusculum_wayland.h"
 #include "string.h"
 #include "wayland-client-protocol.h"
 #include "wayland-server-protocol-core.h"
 #include "wayland-server-core.h"
 #include "wayland-protocols/linux-dmabuf-v1-server-protocol.h"
+#include <wayland-protocols/relative-pointer-unstable-v1-server-protocol.h>
+#include <wayland-protocols/pointer-constraints-unstable-v1-server-protocol.h>
 #include "libdrm/drm_fourcc.h"
 #include "stdio.h"
 #include "unistd.h"
@@ -46,6 +41,9 @@
 #include <immintrin.h>
 
 #include "chronos.h"
+
+static void ptr_constraints_commit_surface(struct wl_resource* surface_res);
+static void ptr_constraints_surface_destroyed(struct wl_resource* surface_res);
 
 #define WL_BTN_LEFT   0x110
 #define WL_BTN_RIGHT  0x111
@@ -183,13 +181,20 @@ static bool dmabuf_commit_copy(crep_window_t* w, const dmabuf_buffer_t* db, uint
     }*/
 
     const bool swap_rb = (db->format == DRM_FORMAT_ABGR8888 || db->format == DRM_FORMAT_XBGR8888);
+    const size_t row_bytes = (size_t)w->content_w * sizeof(uint32_t);
 
-    for (uint32_t row = 0; row < w->content_h; row++) {
-        const uint32_t* src_row = (const uint32_t*)(base + (size_t)row * stride);
-        uint32_t* dst_row = &w->pixels[row * w->content_w];
-        if (!swap_rb) {
-            memcpy(dst_row, src_row, (size_t)w->content_w * sizeof(uint32_t));
-        } else {
+    if (!swap_rb && stride == row_bytes) {
+        memcpy(w->pixels, base, row_bytes * (size_t)w->content_h);
+    } else if (!swap_rb) {
+        for (uint32_t row = 0; row < w->content_h; row++) {
+            const uint32_t* src_row = (const uint32_t*)(base + (size_t)row * stride);
+            uint32_t* dst_row = &w->pixels[row * w->content_w];
+            memcpy(dst_row, src_row, row_bytes);
+        }
+    } else {
+        for (uint32_t row = 0; row < w->content_h; row++) {
+            const uint32_t* restrict src_row = (const uint32_t*)(base + (size_t)row * stride);
+            uint32_t* restrict dst_row = &w->pixels[row * w->content_w];
             for (uint32_t col = 0; col < w->content_w; col++) {
                 const uint32_t px = src_row[col];
                 dst_row[col] = (px & 0xFF00FF00u) | ((px & 0x00FF0000u) >> 16) | ((px & 0x000000FFu) << 16);
@@ -209,6 +214,7 @@ const dmabuf_buffer_t* dmabuf_buffer_from_resource(struct wl_resource* buffer_re
 
 static void wl_surface_iface_commit(struct wl_client* client, struct wl_resource* resource) {
     (void)client;
+    ptr_constraints_commit_surface(resource);
     crep_window_t* w = wl_resource_get_user_data(resource);
     if (!w) return;
     wl_list_insert_list(w->frame_committed.prev, &w->frame_pending);
@@ -268,9 +274,14 @@ static void wl_surface_iface_commit(struct wl_client* client, struct wl_resource
     wl_buffer_send_release(w->wl_buffer_res);
     w->wl_buffer_res = NULL;
 
+    const bool first_commit = !w->has_buffer;
     w->has_buffer = true;
     w->dirty = true;
-    dirty_expand_window(w);
+    if (first_commit) {
+        dirty_expand_window(w);
+    } else {
+        dirty_expand_content(w);
+    }
     g_comp.needs_present = true;
 }
 
@@ -309,6 +320,7 @@ static const struct wl_surface_interface wl_surface_impl = {
 };
 
 void wl_surface_resource_destroy(struct wl_resource* resource) {
+    ptr_constraints_surface_destroyed(resource);
     crep_window_t* w = wl_resource_get_user_data(resource);
     if (!w) return; /* Surface wurde nie zu einem Fenster (kein xdg_toplevel) */
 
@@ -318,7 +330,526 @@ void wl_surface_resource_destroy(struct wl_resource* resource) {
     w->wl_surface_res = NULL;
 }
 
+/* --- Wayland: wl_region --------------- */
 
+typedef struct crep_region_box {
+    bool has_region; /* false = entire surface */
+    bool empty;
+    int32_t x0, y0, x1, y1;
+} crep_region_box_t;
+
+static void wl_region_iface_destroy(struct wl_client* client, struct wl_resource* resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static void wl_region_iface_add(struct wl_client* client, struct wl_resource* resource,
+                                int32_t x, int32_t y, int32_t width, int32_t height) {
+    (void)client;
+    if (width <= 0 || height <= 0) return;
+    crep_region_box_t* r = wl_resource_get_user_data(resource);
+    const int32_t rx1 = x + width;
+    const int32_t ry1 = y + height;
+
+    if (r->empty) {
+        r->x0 = x; r->y0 = y; r->x1 = rx1; r->y1 = ry1;
+        r->empty = false;
+    } else {
+        if (x < r->x0) r->x0 = x;
+        if (y < r->y0) r->y0 = y;
+        if (rx1 > r->x1) r->x1 = rx1;
+        if (ry1 > r->y1) r->y1 = ry1;
+    }
+}
+
+static void wl_region_iface_subtract(struct wl_client* client, struct wl_resource* resource,
+                                     int32_t x, int32_t y, int32_t width, int32_t height) {
+    (void)client;
+    if (width <= 0 || height <= 0) return;
+    crep_region_box_t* r = wl_resource_get_user_data(resource);
+    if (r->empty) return;
+    if (x <= r->x0 && y <= r->y0 && (x + width) >= r->x1 && (y + height) >= r->y1) {
+        r->empty = true;
+    }
+}
+
+static const struct wl_region_interface wl_region_impl = {
+    .destroy  = wl_region_iface_destroy,
+    .add      = wl_region_iface_add,
+    .subtract = wl_region_iface_subtract,
+};
+
+static void wl_region_resource_destroy(struct wl_resource* resource) {
+    free(wl_resource_get_user_data(resource));
+}
+
+static crep_region_box_t region_copy_from_resource(struct wl_resource* region_res) {
+    crep_region_box_t box = { .has_region = false, .empty = false };
+    if (!region_res) return box;
+    const crep_region_box_t* src = wl_resource_get_user_data(region_res);
+    if (!src) return box;
+    box = *src;
+    box.has_region = true;
+    return box;
+}
+
+/* --- Wayland: zwp_relative_pointer_v1 & zwp_pointer_constraints_v1 ----------- */
+
+typedef struct rel_ptr {
+    struct wl_resource* res;
+    struct wl_resource* pointer_res; /* NULL, falls wl_pointer vorher zerstört wurde */
+    struct wl_list link;
+} rel_ptr_t;
+
+typedef enum ptr_constraint_type {
+    PTR_CONSTRAINT_LOCKED,
+    PTR_CONSTRAINT_CONFINED,
+} ptr_constraint_type_t;
+
+typedef struct ptr_constraint {
+    ptr_constraint_type_t type;
+    uint32_t lifetime;
+    bool active;
+    bool oneshot_used;
+
+    struct wl_resource* res;
+    struct wl_resource* surface_res; /* NULL, if wl_surface has been destroyed */
+    struct wl_resource* pointer_res; /* NULL, if wl_pointer has been destroyed */
+
+    /* Active & double-buffered region (surface-local) */
+    crep_region_box_t region;
+    crep_region_box_t pending_region;
+    bool pending_region_dirty;
+
+    bool has_cursor_hint;
+    wl_fixed_t hint_x, hint_y;
+    bool pending_hint_valid;
+    wl_fixed_t pending_hint_x, pending_hint_y;
+
+    struct wl_list link;
+} ptr_constraint_t;
+
+static struct wl_list g_rel_ptrs    = { .prev = &g_rel_ptrs,    .next = &g_rel_ptrs };
+static struct wl_list g_constraints = { .prev = &g_constraints, .next = &g_constraints };
+static ptr_constraint_t* g_active_constraint = NULL;
+
+static bool ptr_window_eligible(const crep_window_t* w);
+static struct wl_client* ptr_client_of(const crep_window_t* w);
+static void ptr_send_frame(struct wl_resource* r);
+
+static bool ptr_constraint_effective_rect(const ptr_constraint_t* c, const crep_window_t* w,
+                                          int32_t* x0, int32_t* y0, int32_t* x1, int32_t* y1) {
+    int32_t rx0 = (int32_t)(w->x + w->content_x);
+    int32_t ry0 = (int32_t)(w->y + w->content_y);
+    int32_t rx1 = rx0 + (int32_t)w->content_w;
+    int32_t ry1 = ry0 + (int32_t)w->content_h;
+
+    if (c->region.has_region) {
+        if (c->region.empty) return false;
+        const int32_t cx0 = rx0 + c->region.x0;
+        const int32_t cy0 = ry0 + c->region.y0;
+        const int32_t cx1 = rx0 + c->region.x1;
+        const int32_t cy1 = ry0 + c->region.y1;
+        if (cx0 > rx0) rx0 = cx0;
+        if (cy0 > ry0) ry0 = cy0;
+        if (cx1 < rx1) rx1 = cx1;
+        if (cy1 < ry1) ry1 = cy1;
+    }
+
+    if (rx0 < 0) rx0 = 0;
+    if (ry0 < 0) ry0 = 0;
+    if (rx1 > (int32_t)g_comp.info.width)  rx1 = (int32_t)g_comp.info.width;
+    if (ry1 > (int32_t)g_comp.info.height) ry1 = (int32_t)g_comp.info.height;
+    if (rx0 >= rx1 || ry0 >= ry1) return false;
+
+    *x0 = rx0; *y0 = ry0; *x1 = rx1; *y1 = ry1;
+    return true;
+}
+
+static void ptr_constraint_deactivate(ptr_constraint_t* c, bool send_event) {
+    if (!c || !c->active) return;
+
+    if (g_active_constraint == c) g_active_constraint = NULL;
+    c->active = false;
+    if (c->lifetime == ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT) {
+        c->oneshot_used = true;
+    }
+
+    /* Beim Entsperren optional gesetzten Cursor-Hint anwenden */
+    if (c->type == PTR_CONSTRAINT_LOCKED && c->has_cursor_hint && c->surface_res) {
+        crep_window_t* w = wl_resource_get_user_data(c->surface_res);
+        if (w && w->active) {
+            const int32_t tx = (int32_t)(w->x + w->content_x) + wl_fixed_to_int(c->hint_x);
+            const int32_t ty = (int32_t)(w->y + w->content_y) + wl_fixed_to_int(c->hint_y);
+            compositor_warp_cursor(tx, ty);
+        }
+        c->has_cursor_hint = false;
+    }
+
+    if (send_event && c->res) {
+        if (c->type == PTR_CONSTRAINT_LOCKED)
+            zwp_locked_pointer_v1_send_unlocked(c->res);
+        else
+            zwp_confined_pointer_v1_send_unconfined(c->res);
+    }
+}
+
+static bool ptr_constraint_can_activate(const ptr_constraint_t* c) {
+    if (!c || c->oneshot_used || !c->surface_res || !c->pointer_res) return false;
+    if (g_comp.drag_window || g_comp.resize_window || g_comp.pressed_btn_window) return false;
+
+    crep_window_t* w = wl_resource_get_user_data(c->surface_res);
+    if (!ptr_window_eligible(w)) return false;
+    if (g_comp.ptr_focus != w || w->id != g_comp.ptr_focus_id) return false;
+    if (g_comp.focused_window != w) return false;
+
+    int32_t x0, y0, x1, y1;
+    if (!ptr_constraint_effective_rect(c, w, &x0, &y0, &x1, &y1)) return false;
+    return g_comp.mx >= x0 && g_comp.mx < x1 && g_comp.my >= y0 && g_comp.my < y1;
+}
+
+void wayland_pointer_constraints_update(void) {
+    if (g_active_constraint) {
+        ptr_constraint_t* cur = g_active_constraint;
+        crep_window_t* w = cur->surface_res ? wl_resource_get_user_data(cur->surface_res) : NULL;
+        const bool compositor_grab =
+            g_comp.drag_window || g_comp.resize_window || g_comp.pressed_btn_window;
+
+        int32_t x0, y0, x1, y1;
+        const bool still_valid =
+            !compositor_grab && cur->pointer_res && ptr_window_eligible(w) &&
+            g_comp.ptr_focus == w && w->id == g_comp.ptr_focus_id &&
+            g_comp.focused_window == w &&
+            ptr_constraint_effective_rect(cur, w, &x0, &y0, &x1, &y1);
+
+        if (!still_valid) {
+            ptr_constraint_deactivate(cur, true);
+        } else if (cur->type == PTR_CONSTRAINT_CONFINED) {
+            int32_t cx = g_comp.mx;
+            int32_t cy = g_comp.my;
+            wayland_pointer_clamp_confined(&cx, &cy);
+            if (cx != g_comp.mx || cy != g_comp.my) compositor_warp_cursor(cx, cy);
+            return;
+        } else {
+            return;
+        }
+    }
+
+    ptr_constraint_t* c;
+    wl_list_for_each(c, &g_constraints, link) {
+        if (!ptr_constraint_can_activate(c)) continue;
+        c->active = true;
+        g_active_constraint = c;
+        if (c->type == PTR_CONSTRAINT_LOCKED)
+            zwp_locked_pointer_v1_send_locked(c->res);
+        else
+            zwp_confined_pointer_v1_send_confined(c->res);
+        return;
+    }
+}
+
+bool wayland_pointer_is_locked(void) {
+    return g_active_constraint && g_active_constraint->type == PTR_CONSTRAINT_LOCKED;
+}
+
+bool wayland_pointer_is_constrained(void) {
+    return g_active_constraint != NULL;
+}
+
+void wayland_pointer_clamp_confined(int32_t* mx, int32_t* my) {
+    if (!g_active_constraint || g_active_constraint->type != PTR_CONSTRAINT_CONFINED) return;
+    if (!g_active_constraint->surface_res) return;
+    crep_window_t* w = wl_resource_get_user_data(g_active_constraint->surface_res);
+    if (!w || !w->active) return;
+
+    int32_t x0, y0, x1, y1;
+    if (!ptr_constraint_effective_rect(g_active_constraint, w, &x0, &y0, &x1, &y1)) return;
+    if (*mx < x0) *mx = x0;
+    if (*mx >= x1) *mx = x1 - 1;
+    if (*my < y0) *my = y0;
+    if (*my >= y1) *my = y1 - 1;
+}
+
+static void ptr_constraints_commit_surface(struct wl_resource* surface_res) {
+    bool touched = false;
+    ptr_constraint_t* c;
+    wl_list_for_each(c, &g_constraints, link) {
+        if (c->surface_res != surface_res) continue;
+        if (c->pending_region_dirty) {
+            c->region = c->pending_region;
+            c->pending_region_dirty = false;
+            touched = true;
+        }
+        if (c->pending_hint_valid) {
+            c->has_cursor_hint = true;
+            c->hint_x = c->pending_hint_x;
+            c->hint_y = c->pending_hint_y;
+            c->pending_hint_valid = false;
+        }
+    }
+    if (touched) wayland_pointer_constraints_update();
+}
+
+static void ptr_constraints_surface_destroyed(struct wl_resource* surface_res) {
+    ptr_constraint_t* c;
+    wl_list_for_each(c, &g_constraints, link) {
+        if (c->surface_res != surface_res) continue;
+        if (c->active) ptr_constraint_deactivate(c, true);
+        c->surface_res = NULL;
+    }
+}
+
+static void ptr_protocols_pointer_destroyed(struct wl_resource* pointer_res) {
+    rel_ptr_t* rp;
+    wl_list_for_each(rp, &g_rel_ptrs, link) {
+        if (rp->pointer_res == pointer_res) rp->pointer_res = NULL;
+    }
+
+    ptr_constraint_t* c;
+    wl_list_for_each(c, &g_constraints, link) {
+        if (c->pointer_res != pointer_res) continue;
+        if (c->active) ptr_constraint_deactivate(c, true);
+        c->pointer_res = NULL;
+    }
+}
+
+static void ptr_send_relative_motion(struct wl_client* c, int32_t dx, int32_t dy) {
+    if (dx == 0 && dy == 0) return;
+
+    const uint64_t us = (uint64_t)(now_ns() / 1000);
+    const uint32_t utime_hi = (uint32_t)(us >> 32);
+    const uint32_t utime_lo = (uint32_t)(us & 0xFFFFFFFFu);
+    const wl_fixed_t fdx = wl_fixed_from_int(dx);
+    const wl_fixed_t fdy = wl_fixed_from_int(dy);
+
+    rel_ptr_t* rp;
+    wl_list_for_each(rp, &g_rel_ptrs, link) {
+        if (!rp->pointer_res) continue;
+        if (wl_resource_get_client(rp->res) != c) continue;
+        zwp_relative_pointer_v1_send_relative_motion(
+            rp->res, utime_hi, utime_lo, fdx, fdy, fdx, fdy
+        );
+    }
+}
+
+/* --- zwp_relative_pointer_v1 ------------------------------------------------- */
+
+static void rel_ptr_iface_destroy(struct wl_client* client, struct wl_resource* resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static const struct zwp_relative_pointer_v1_interface rel_ptr_impl = {
+    .destroy = rel_ptr_iface_destroy,
+};
+
+static void rel_ptr_resource_destroy(struct wl_resource* resource) {
+    rel_ptr_t* rp = wl_resource_get_user_data(resource);
+    wl_list_remove(&rp->link);
+    free(rp);
+}
+
+static void rel_ptr_mgr_iface_destroy(struct wl_client* client, struct wl_resource* resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static void rel_ptr_mgr_iface_get_relative_pointer(struct wl_client* client,
+                                                   struct wl_resource* resource,
+                                                   uint32_t id,
+                                                   struct wl_resource* pointer) {
+    rel_ptr_t* rp = calloc(1, sizeof(*rp));
+    if (!rp) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+
+    struct wl_resource* res = wl_resource_create(
+        client, &zwp_relative_pointer_v1_interface, wl_resource_get_version(resource), id
+    );
+    if (!res) {
+        free(rp);
+        wl_client_post_no_memory(client);
+        return;
+    }
+
+    rp->res = res;
+    rp->pointer_res = pointer;
+    wl_list_insert(g_rel_ptrs.prev, &rp->link);
+    wl_resource_set_implementation(res, &rel_ptr_impl, rp, rel_ptr_resource_destroy);
+}
+
+static const struct zwp_relative_pointer_manager_v1_interface rel_ptr_mgr_impl = {
+    .destroy              = rel_ptr_mgr_iface_destroy,
+    .get_relative_pointer = rel_ptr_mgr_iface_get_relative_pointer,
+};
+
+static void zwp_relative_pointer_manager_bind(struct wl_client* client, void* data,
+                                              uint32_t version, uint32_t id) {
+    (void)data;
+    struct wl_resource* res = wl_resource_create(
+        client, &zwp_relative_pointer_manager_v1_interface, (int)version, id
+    );
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(res, &rel_ptr_mgr_impl, NULL, NULL);
+}
+
+/* --- zwp_locked_pointer_v1 / zwp_confined_pointer_v1 ------------------------- */
+
+static void ptr_constraint_iface_destroy(struct wl_client* client, struct wl_resource* resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static void locked_ptr_iface_set_cursor_position_hint(struct wl_client* client,
+                                                      struct wl_resource* resource,
+                                                      wl_fixed_t surface_x,
+                                                      wl_fixed_t surface_y) {
+    (void)client;
+    ptr_constraint_t* c = wl_resource_get_user_data(resource);
+    c->pending_hint_valid = true;
+    c->pending_hint_x = surface_x;
+    c->pending_hint_y = surface_y;
+}
+
+static void ptr_constraint_iface_set_region(struct wl_client* client,
+                                            struct wl_resource* resource,
+                                            struct wl_resource* region) {
+    (void)client;
+    ptr_constraint_t* c = wl_resource_get_user_data(resource);
+    c->pending_region = region_copy_from_resource(region);
+    c->pending_region_dirty = true;
+}
+
+static const struct zwp_locked_pointer_v1_interface locked_ptr_impl = {
+    .destroy                  = ptr_constraint_iface_destroy,
+    .set_cursor_position_hint = locked_ptr_iface_set_cursor_position_hint,
+    .set_region               = ptr_constraint_iface_set_region,
+};
+
+static const struct zwp_confined_pointer_v1_interface confined_ptr_impl = {
+    .destroy    = ptr_constraint_iface_destroy,
+    .set_region = ptr_constraint_iface_set_region,
+};
+
+static void ptr_constraint_resource_destroy(struct wl_resource* resource) {
+    ptr_constraint_t* c = wl_resource_get_user_data(resource);
+    c->res = NULL;
+    if (c->active) ptr_constraint_deactivate(c, false);
+    wl_list_remove(&c->link);
+    free(c);
+}
+
+/* --- zwp_pointer_constraints_v1 ---------------------------------------------- */
+
+static void ptr_constraints_create(struct wl_client* client, struct wl_resource* resource,
+                                   uint32_t id, struct wl_resource* surface,
+                                   struct wl_resource* pointer, struct wl_resource* region,
+                                   uint32_t lifetime, ptr_constraint_type_t type) {
+    if (lifetime != ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT &&
+        lifetime != ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT) {
+        wl_resource_post_error(resource, 0, "invalid constraint lifetime %u", lifetime);
+        return;
+    }
+
+    ptr_constraint_t* existing;
+    wl_list_for_each(existing, &g_constraints, link) {
+        if (existing->surface_res == surface && existing->pointer_res == pointer) {
+            wl_resource_post_error(resource, ZWP_POINTER_CONSTRAINTS_V1_ERROR_ALREADY_CONSTRAINED,
+                                   "pointer constraint already requested for this surface");
+            return;
+        }
+    }
+
+    ptr_constraint_t* c = calloc(1, sizeof(*c));
+    if (!c) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+
+    const struct wl_interface* iface = (type == PTR_CONSTRAINT_LOCKED)
+        ? &zwp_locked_pointer_v1_interface
+        : &zwp_confined_pointer_v1_interface;
+    const void* impl = (type == PTR_CONSTRAINT_LOCKED)
+        ? (const void*)&locked_ptr_impl
+        : (const void*)&confined_ptr_impl;
+
+    struct wl_resource* res = wl_resource_create(client, iface, wl_resource_get_version(resource), id);
+    if (!res) {
+        free(c);
+        wl_client_post_no_memory(client);
+        return;
+    }
+
+    c->type        = type;
+    c->lifetime    = lifetime;
+    c->res         = res;
+    c->surface_res = surface;
+    c->pointer_res = pointer;
+    c->region      = region_copy_from_resource(region);
+
+    wl_list_insert(g_constraints.prev, &c->link);
+    wl_resource_set_implementation(res, impl, c, ptr_constraint_resource_destroy);
+
+    wayland_pointer_constraints_update();
+}
+
+static void ptr_constraints_iface_destroy(struct wl_client* client, struct wl_resource* resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static void ptr_constraints_iface_lock_pointer(struct wl_client* client, struct wl_resource* resource,
+                                               uint32_t id, struct wl_resource* surface,
+                                               struct wl_resource* pointer, struct wl_resource* region,
+                                               uint32_t lifetime) {
+    ptr_constraints_create(client, resource, id, surface, pointer, region,
+                           lifetime, PTR_CONSTRAINT_LOCKED);
+}
+
+static void ptr_constraints_iface_confine_pointer(struct wl_client* client, struct wl_resource* resource,
+                                                  uint32_t id, struct wl_resource* surface,
+                                                  struct wl_resource* pointer, struct wl_resource* region,
+                                                  uint32_t lifetime) {
+    ptr_constraints_create(client, resource, id, surface, pointer, region,
+                           lifetime, PTR_CONSTRAINT_CONFINED);
+}
+
+static const struct zwp_pointer_constraints_v1_interface ptr_constraints_impl = {
+    .destroy         = ptr_constraints_iface_destroy,
+    .lock_pointer    = ptr_constraints_iface_lock_pointer,
+    .confine_pointer = ptr_constraints_iface_confine_pointer,
+};
+
+static void zwp_pointer_constraints_bind(struct wl_client* client, void* data,
+                                         uint32_t version, uint32_t id) {
+    (void)data;
+    struct wl_resource* res = wl_resource_create(
+        client, &zwp_pointer_constraints_v1_interface, (int)version, id
+    );
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(res, &ptr_constraints_impl, NULL, NULL);
+}
+
+bool crep_pointer_protocols_init(struct wl_display* display) {
+    if (!wl_global_create(display, &zwp_relative_pointer_manager_v1_interface, 1,
+                          NULL, zwp_relative_pointer_manager_bind)) {
+        printf("wl_global_create(zwp_relative_pointer_manager_v1) failed\n");
+        return false;
+    }
+    if (!wl_global_create(display, &zwp_pointer_constraints_v1_interface, 1,
+                          NULL, zwp_pointer_constraints_bind)) {
+        printf("wl_global_create(zwp_pointer_constraints_v1) failed\n");
+        return false;
+    }
+    return true;
+}
 
 #define MAX_POINTER_RES 16
 
@@ -365,8 +896,11 @@ void ptr_clear_focus(void) {
     crep_window_t* w = g_comp.ptr_focus;
     if (!w) return;
 
-    /* Slot koennte zwischenzeitlich recycelt worden sein (anderes Fenster,
-     * gleicher Array-Index). Nur senden, wenn es noch dasselbe Fenster ist. */
+    if (g_active_constraint && g_active_constraint->surface_res == w->wl_surface_res) {
+        ptr_constraint_deactivate(g_active_constraint, true);
+    }
+    compositor_set_cursor_visible(true);
+
     if (w->active && w->id == g_comp.ptr_focus_id && w->wl_surface_res) {
         struct wl_client* c = ptr_client_of(w);
         const uint32_t serial = input_next_serial();
@@ -401,29 +935,43 @@ static void ptr_set_focus(crep_window_t* w) {
         wl_pointer_send_enter(g_ptr_res[i], serial, w->wl_surface_res, fx, fy);
         ptr_send_frame(g_ptr_res[i]);
     }
+    wayland_pointer_constraints_update();
 }
 
 /* Fenster geht weg (Teardown/Minimize): Fokus und Grab verwerfen, OHNE noch
  * ein leave zu senden, wenn die Surface schon zerstoert wird. */
 void ptr_window_gone(const crep_window_t* w) {
+    if (g_active_constraint && g_active_constraint->surface_res == w->wl_surface_res) {
+        ptr_constraint_deactivate(g_active_constraint, true);
+    }
     if (g_comp.ptr_focus != w) return;
+
+    compositor_set_cursor_visible(true);
     g_comp.ptr_focus = NULL;
     g_comp.ptr_focus_id = 0;
     g_comp.ptr_buttons_down = 0;
 }
 
-static void ptr_send_motion(void) {
+static void ptr_send_motion(int32_t dx, int32_t dy, bool send_abs) {
     crep_window_t* w = g_comp.ptr_focus;
     if (!w || !w->active || w->id != g_comp.ptr_focus_id || !w->wl_surface_res) return;
 
     struct wl_client* c = ptr_client_of(w);
-    wl_fixed_t fx, fy;
-    ptr_local_coords(w, &fx, &fy);
+    wl_fixed_t fx = 0, fy = 0;
+    if (send_abs) ptr_local_coords(w, &fx, &fy);
 
     const uint32_t t = input_time_ms();
+    if (send_abs) {
+        for (int i = 0; i < g_ptr_res_count; i++) {
+            if (wl_resource_get_client(g_ptr_res[i]) != c) continue;
+            wl_pointer_send_motion(g_ptr_res[i], t, fx, fy);
+        }
+    }
+
+    ptr_send_relative_motion(c, dx, dy);
+
     for (int i = 0; i < g_ptr_res_count; i++) {
         if (wl_resource_get_client(g_ptr_res[i]) != c) continue;
-        wl_pointer_send_motion(g_ptr_res[i], t, fx, fy);
         ptr_send_frame(g_ptr_res[i]);
     }
 }
@@ -458,12 +1006,7 @@ static crep_window_t* ptr_content_window_at(int32_t x, int32_t y) {
     return w;
 }
 
-/* Wird aus process_mouse() nach jedem MOVE-Event aufgerufen (auch waehrend
- * eines SSD-Drags/Resizes -- dann ist grab_active true und der Client sieht
- * nichts). */
-static void seat_pointer_update(bool moved) {
-    /* Compositor-Grab (Titelleiste ziehen / Rand ziehen / SSD-Button halten):
-     * der Client darf davon nichts mitbekommen. */
+static void seat_pointer_update(bool moved, int32_t dx, int32_t dy) {
     const bool compositor_grab =
         g_comp.drag_window || g_comp.resize_window || g_comp.pressed_btn_window;
 
@@ -472,32 +1015,43 @@ static void seat_pointer_update(bool moved) {
         return;
     }
 
-    /* Implicit Grab: Taste gehalten -> Fokus bleibt, motion laeuft weiter,
-     * auch wenn der Cursor das Fenster verlassen hat. */
+    if (g_active_constraint) {
+        wayland_pointer_constraints_update();
+        if (g_active_constraint) {
+            if (moved) {
+                const bool locked = (g_active_constraint->type == PTR_CONSTRAINT_LOCKED);
+                ptr_send_motion(dx, dy, !locked);
+            }
+            return;
+        }
+    }
+
     if (g_comp.ptr_buttons_down && g_comp.ptr_focus) {
-        if (moved) ptr_send_motion();
+        if (moved) ptr_send_motion(dx, dy, true);
         return;
     }
 
     crep_window_t* target = ptr_content_window_at(g_comp.mx, g_comp.my);
     if (target != g_comp.ptr_focus || (target && target->id != g_comp.ptr_focus_id)) {
-        ptr_set_focus(target); /* enter/leave */
-        return;                /* enter traegt bereits die aktuelle Position */
+        ptr_set_focus(target);
+        return;
     }
-    if (target && moved) ptr_send_motion();
+    if (target) {
+        if (moved) ptr_send_motion(dx, dy, true);
+        wayland_pointer_constraints_update();
+    }
 }
 
-/* Cursor hat sich bewegt (MOVE-Event). */
+void seat_pointer_motion_delta(int32_t dx, int32_t dy) {
+    seat_pointer_update(true, dx, dy);
+}
+
 void seat_pointer_motion(void) {
-    seat_pointer_update(true);
+    seat_pointer_update(true, 0, 0);
 }
 
-/* Fokus neu bewerten, OHNE dass sich der Cursor bewegt hat: nach Ende eines
- * Compositor-Grabs, nach Fenster-Open/Close/Minimize/Restore/Resize, nach
- * Fensterverschiebung -- sonst bliebe ein ruhender Cursor "blind" bis zur
- * naechsten Mausbewegung (Hover-Effekte im Client wuerden ausbleiben). */
 void seat_pointer_refocus(void) {
-    seat_pointer_update(false);
+    seat_pointer_update(false, 0, 0);
 }
 
 /* Tastenaenderung. changed = XOR-Maske alt/neu, now = neuer Zustand.
@@ -546,12 +1100,12 @@ void seat_pointer_buttons(uint8_t changed, uint8_t now) {
 
 /* --- wl_pointer resource ----------------------------------------------------- */
 static void wl_pointer_iface_set_cursor(struct wl_client* client, struct wl_resource* resource,
-                                         uint32_t serial, struct wl_resource* surface,
-                                         int32_t hotspot_x, int32_t hotspot_y) {
-    (void)client; (void)resource; (void)serial; (void)surface; (void)hotspot_x; (void)hotspot_y;
-    /* Der Compositor zeichnet den Cursor selbst (xcursor/Fallback); Cursor-
-     * Surfaces von Clients werden bewusst ignoriert. Ein Client, der
-     * set_cursor ruft, bekommt dafuer keinen Fehler. */
+                                        uint32_t serial, struct wl_resource* surface,
+                                        int32_t hotspot_x, int32_t hotspot_y) {
+    (void)resource; (void)serial; (void)hotspot_x; (void)hotspot_y;
+    crep_window_t* w = g_comp.ptr_focus;
+    if (!w || ptr_client_of(w) != client) return;
+    compositor_set_cursor_visible(surface != NULL);
 }
 
 static void wl_pointer_iface_release(struct wl_client* client, struct wl_resource* resource) {
@@ -565,6 +1119,7 @@ static const struct wl_pointer_interface wl_pointer_impl = {
 };
 
 static void wl_pointer_resource_destroy(struct wl_resource* resource) {
+    ptr_protocols_pointer_destroyed(resource);
     for (int i = 0; i < g_ptr_res_count; i++) {
         if (g_ptr_res[i] == resource) {
             g_ptr_res[i] = g_ptr_res[--g_ptr_res_count];
@@ -659,10 +1214,22 @@ static void compositor_iface_create_surface(struct wl_client* client, struct wl_
 }
 
 static void compositor_iface_create_region(struct wl_client* client, struct wl_resource* resource, uint32_t id) {
-    (void)client; (void)resource; (void)id;
-    /* Regionen (set_input_region/set_opaque_region) werten wir aktuell
-     * nicht aus -- ein Stub-Resource reicht, damit Clients, die dennoch
-     * Regionen anlegen, nicht an einem Protokollfehler scheitern. */
+    (void)resource;
+    crep_region_box_t* r = calloc(1, sizeof(*r));
+    if (!r) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    r->has_region = true;
+    r->empty = true;
+
+    struct wl_resource* reg = wl_resource_create(client, &wl_region_interface, 1, id);
+    if (!reg) {
+        free(r);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(reg, &wl_region_impl, r, wl_region_resource_destroy);
 }
 
 static const struct wl_compositor_interface wl_compositor_impl = {
@@ -709,7 +1276,7 @@ void wl_output_bind(struct wl_client* client, void* data, uint32_t version, uint
         WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
         (int32_t)g_comp.info.width,
         (int32_t)g_comp.info.height,
-        144 /* mHz */
+        60000 /* mHz (60 Hz) */
     );
 
     if (version >= WL_OUTPUT_SCALE_SINCE_VERSION) wl_output_send_scale(resource, 1);

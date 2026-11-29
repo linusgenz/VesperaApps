@@ -127,6 +127,7 @@ typedef enum {
 typedef struct compositor_state {
     int fb;
     int mouse;
+    struct wl_event_source* fb_source;
     fb_info_t info;
     display_config_t display_cfg;
 
@@ -136,8 +137,11 @@ typedef struct compositor_state {
 
     int32_t mx, my;
     int32_t prev_mx, prev_my; /* cursor position from last composite, for dirty erase */
+    bool hw_cursor;
+    bool cursor_hidden;
     uint8_t last_buttons;
     bool needs_present;
+    bool flip_in_flight;
 
     /* Accumulated dirty region; expanded by events, reset after each composite.
      * x1 < x0 (INT32_MIN / INT32_MAX) indicates the region is empty. */
@@ -191,6 +195,7 @@ int64_t now_ns(void);
 extern compositor_state_t g_comp;
 
 void dirty_expand_window(const crep_window_t* w);
+void dirty_expand_content(const crep_window_t* w);
 
 int window_alloc_shm(crep_window_t* w);
 
@@ -215,5 +220,9 @@ resize_edge_t hit_test_resize_edge(const crep_window_t* w, int32_t mx, int32_t m
 void z_add(int slot);
 
 int w_slot(const crep_window_t* w);
+
+void compositor_set_cursor_visible(bool visible);
+
+void compositor_warp_cursor(int32_t x, int32_t y);
 
 #endif //VESPERAOS_CREPUSCULUM_H

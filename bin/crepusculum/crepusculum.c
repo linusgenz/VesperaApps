@@ -101,16 +101,6 @@ compositor_state_t g_comp;
 static loaded_cursor_t g_xcursor;
 static bool g_xcursor_ok = false;
 
-/* --- Async Mouse Ring Buffer ---------------------------------------------- */
-typedef struct {
-    mice_event events[MOUSE_BUF_SIZE];
-    uint32_t head; /* writer advances head */
-    uint32_t tail; /* reader advances tail */
-    //ves_mutex_t mtx;
-} mouse_ring_t;
-
-static mouse_ring_t g_mouse_ring;
-
 /* --- Color Helpers -------------------------------------------------------- */
 static uint8_t color_get_a(uint32_t c) {
     return (c >> 24) & 0xFF;
@@ -168,15 +158,15 @@ static void init_cursor_pixels(void) {
     for (int row = 0; row < 16; row++) {
         for (int col = 0; col < 16; col++) {
             switch (G_CURSOR_MAP[row][col]) {
-            case 1:
-                g_cursor_pixels[row * 16 + col] = 0xFFFFFFFF;
-                break;
-            case 2:
-                g_cursor_pixels[row * 16 + col] = 0xFF000000;
-                break;
-            default:
-                g_cursor_pixels[row * 16 + col] = 0x00000000;
-                break;
+                case 1:
+                    g_cursor_pixels[row * 16 + col] = 0xFFFFFFFF;
+                    break;
+                case 2:
+                    g_cursor_pixels[row * 16 + col] = 0xFF000000;
+                    break;
+                default:
+                    g_cursor_pixels[row * 16 + col] = 0x00000000;
+                    break;
             }
         }
     }
@@ -191,6 +181,35 @@ static void init_cursor_pixels(void) {
         );
     } else {
         printf("Crepusculum: xcursor load failed, using built-in fallback\n");
+    }
+}
+
+static void init_hw_cursor(void) {
+    fb_cursor_image_t img;
+    if (g_xcursor_ok) {
+        img.pixels = g_xcursor.pixels;
+        img.width = g_xcursor.width;
+        img.height = g_xcursor.height;
+        img.hotspot_x = (int32_t)g_xcursor.xhot;
+        img.hotspot_y = (int32_t)g_xcursor.yhot;
+    } else {
+        img.pixels = g_cursor_pixels;
+        img.width = 16;
+        img.height = 16;
+        img.hotspot_x = 0;
+        img.hotspot_y = 0;
+    }
+
+    if (ioctl(g_comp.fb, FB_IOCTL_CURSOR_SET_IMAGE, &img) == 0) {
+        fb_cursor_pos_t pos = {.x = g_comp.mx, .y = g_comp.my};
+        uint32_t vis = 1;
+        ioctl(g_comp.fb, FB_IOCTL_CURSOR_MOVE, &pos);
+        ioctl(g_comp.fb, FB_IOCTL_CURSOR_VISIBLE, &vis);
+        g_comp.hw_cursor = true;
+        printf("Crepusculum: hardware cursor enabled (%ux%u)\n", img.width, img.height);
+    } else {
+        g_comp.hw_cursor = false;
+        printf("Crepusculum: hardware cursor unavailable, using software cursor\n");
     }
 }
 
@@ -313,7 +332,7 @@ void window_free_shm(crep_window_t* w) {
 
 int window_resize_shm(crep_window_t* w) {
     if (w->pixels && w->pixels != MAP_FAILED) {
-        munmap(w->pixels, w->mapped_fb_size);   /* alte, tatsächlich gemappte Größe */
+        munmap(w->pixels, w->mapped_fb_size); /* alte, tatsächlich gemappte Größe */
         w->pixels = NULL;
         w->mapped_fb_size = 0;
     }
@@ -324,7 +343,7 @@ int window_resize_shm(crep_window_t* w) {
     w->pixels = (uint32_t*)mmap(NULL, new_fb_size, PROT_READ | PROT_WRITE, MAP_SHARED, w->fb_shm, 0);
     if (w->pixels == MAP_FAILED) return -1;
 
-    w->mapped_fb_size = new_fb_size;   /* NEU: nach erfolgreichem mmap aktualisieren */
+    w->mapped_fb_size = new_fb_size; /* NEU: nach erfolgreichem mmap aktualisieren */
 
     w->sync->width = w->content_w;
     w->sync->height = w->content_h;
@@ -522,7 +541,8 @@ void window_set_focus(crep_window_t* w) {
              * fuer das Configure erst NACH dem Umschalten berechnen, siehe unten. */
         } else {
             const vbus_display_window_id_t notif = {.window_id = prev->id, ._pad = 0};
-            vbus_signal_to(VBUS_IFACE_DISPLAY, VBUS_DISP_FOCUS_LOST, realm_id, prev->owner_realm_id, &notif, sizeof(notif));
+            vbus_signal_to(VBUS_IFACE_DISPLAY, VBUS_DISP_FOCUS_LOST, realm_id, prev->owner_realm_id, &notif,
+                           sizeof(notif));
         }
     }
 
@@ -549,6 +569,7 @@ void window_set_focus(crep_window_t* w) {
         );
     }
     g_comp.needs_present = true;
+    wayland_pointer_constraints_update();
 }
 
 static void window_focus_next(void) {
@@ -603,8 +624,6 @@ void wayland_window_teardown(crep_window_t* w) {
 }
 
 
-
-
 /* --- Dirty Region Helpers ------------------------------------------------- */
 static void dirty_reset(void) {
     g_comp.dirty_region.x0 = INT32_MAX;
@@ -630,14 +649,72 @@ void dirty_expand_window(const crep_window_t* w) {
                  (int32_t)(w->x + w->w), (int32_t)(w->y + w->h));
 }
 
-static void dirty_expand_cursor(int32_t cx, int32_t cy) {
+void dirty_expand_content(const crep_window_t* w) {
+    if (!w || !w->active) return;
+    const int32_t x0 = (int32_t)(w->x + w->content_x);
+    const int32_t y0 = (int32_t)(w->y + w->content_y);
+    dirty_expand(x0, y0, x0 + (int32_t)w->content_w, y0 + (int32_t)w->content_h);
+}
+
+static void get_cursor_bounds(int32_t cx, int32_t cy, int32_t* x0, int32_t* y0, int32_t* x1, int32_t* y1) {
     if (g_xcursor_ok) {
-        dirty_expand(cx - (int32_t)g_xcursor.xhot,
-                     cy - (int32_t)g_xcursor.yhot,
-                     cx - (int32_t)g_xcursor.xhot + (int32_t)g_xcursor.width,
-                     cy - (int32_t)g_xcursor.yhot + (int32_t)g_xcursor.height);
+        *x0 = cx - (int32_t)g_xcursor.xhot;
+        *y0 = cy - (int32_t)g_xcursor.yhot;
+        *x1 = *x0 + (int32_t)g_xcursor.width;
+        *y1 = *y0 + (int32_t)g_xcursor.height;
     } else {
-        dirty_expand(cx, cy, cx + 16, cy + 16);
+        *x0 = cx;
+        *y0 = cy;
+        *x1 = cx + 16;
+        *y1 = cy + 16;
+    }
+}
+
+static void dirty_expand_cursor(int32_t cx, int32_t cy) {
+    int32_t x0, y0, x1, y1;
+    get_cursor_bounds(cx, cy, &x0, &y0, &x1, &y1);
+    dirty_expand(x0, y0, x1, y1);
+}
+
+void compositor_set_cursor_visible(bool visible) {
+    const bool hidden = !visible;
+    if (g_comp.cursor_hidden == hidden) return;
+    g_comp.cursor_hidden = hidden;
+
+    if (g_comp.hw_cursor) {
+        uint32_t vis = visible ? 1u : 0u;
+        ioctl(g_comp.fb, FB_IOCTL_CURSOR_VISIBLE, &vis);
+    } else {
+        dirty_expand_cursor(g_comp.prev_mx, g_comp.prev_my);
+        dirty_expand_cursor(g_comp.mx, g_comp.my);
+        g_comp.prev_mx = g_comp.mx;
+        g_comp.prev_my = g_comp.my;
+        g_comp.needs_present = true;
+    }
+}
+
+void compositor_warp_cursor(int32_t x, int32_t y) {
+    if (x < 0) x = 0;
+    if (x >= (int32_t)g_comp.info.width) x = (int32_t)g_comp.info.width - 1;
+    if (y < 0) y = 0;
+    if (y >= (int32_t)g_comp.info.height) y = (int32_t)g_comp.info.height - 1;
+
+    if (x == g_comp.mx && y == g_comp.my) return;
+
+    const int32_t old_x = g_comp.mx;
+    const int32_t old_y = g_comp.my;
+    g_comp.mx = x;
+    g_comp.my = y;
+    g_comp.prev_mx = x;
+    g_comp.prev_my = y;
+
+    if (g_comp.hw_cursor) {
+        fb_cursor_pos_t pos = {.x = x, .y = y};
+        ioctl(g_comp.fb, FB_IOCTL_CURSOR_MOVE, &pos);
+    } else if (!g_comp.cursor_hidden) {
+        dirty_expand_cursor(old_x, old_y);
+        dirty_expand_cursor(x, y);
+        g_comp.needs_present = true;
     }
 }
 
@@ -645,21 +722,33 @@ static void backbuf_blit_window(const crep_window_t* w) {
     const uint32_t sw = g_comp.info.width;
     const uint32_t sh = g_comp.info.height;
 
-    uint32_t dst_x0 = w->x + w->content_x;
-    uint32_t dst_y0 = w->y + w->content_y;
-    uint32_t dst_x1 = dst_x0 + w->content_w;
-    uint32_t dst_y1 = dst_y0 + w->content_h;
+    const uint32_t content_x0 = w->x + w->content_x;
+    const uint32_t content_y0 = w->y + w->content_y;
 
-    if (dst_x0 >= sw || dst_y0 >= sh) return;
-    if (dst_x1 > sw) dst_x1 = sw;
-    if (dst_y1 > sh) dst_y1 = sh;
+    int32_t dst_x0 = (int32_t)content_x0;
+    int32_t dst_y0 = (int32_t)content_y0;
+    int32_t dst_x1 = (int32_t)(content_x0 + w->content_w);
+    int32_t dst_y1 = (int32_t)(content_y0 + w->content_h);
+
+    /* Clip to both screen bounds and current dirty region */
+    if (dst_x0 < g_comp.dirty_region.x0) dst_x0 = g_comp.dirty_region.x0;
+    if (dst_y0 < g_comp.dirty_region.y0) dst_y0 = g_comp.dirty_region.y0;
+    if (dst_x1 > g_comp.dirty_region.x1) dst_x1 = g_comp.dirty_region.x1;
+    if (dst_y1 > g_comp.dirty_region.y1) dst_y1 = g_comp.dirty_region.y1;
+
+    if (dst_x0 < 0) dst_x0 = 0;
+    if (dst_y0 < 0) dst_y0 = 0;
+    if (dst_x1 > (int32_t)sw) dst_x1 = (int32_t)sw;
+    if (dst_y1 > (int32_t)sh) dst_y1 = (int32_t)sh;
     if (dst_x0 >= dst_x1 || dst_y0 >= dst_y1) return;
 
-    for (uint32_t row = dst_y0; row < dst_y1; row++) {
-        uint32_t src_row = row - dst_y0;
-        const uint32_t* src = &w->pixels[src_row * w->content_w + (dst_x0 - (w->x + w->content_x))];
-        uint32_t* dst = &g_comp.backbuf[row * sw + dst_x0];
-        memcpy(dst, src, (dst_x1 - dst_x0) * sizeof(uint32_t));
+    const uint32_t copy_bytes = (uint32_t)(dst_x1 - dst_x0) * (uint32_t)sizeof(uint32_t);
+    const uint32_t src_col = (uint32_t)dst_x0 - content_x0;
+    for (uint32_t row = (uint32_t)dst_y0; row < (uint32_t)dst_y1; row++) {
+        const uint32_t src_row = row - content_y0;
+        const uint32_t* src = &w->pixels[src_row * w->content_w + src_col];
+        uint32_t* dst = &g_comp.backbuf[row * sw + (uint32_t)dst_x0];
+        memcpy(dst, src, copy_bytes);
     }
 }
 
@@ -872,12 +961,65 @@ static void ssd_draw_decorations(crep_window_t* w) {
 
     // Borders
     ssd_fill_rect(w->x, w->y + cfg->ssd_titlebar_h - 1, w->w, 1, cfg->ssd_color_border); // Bottom title
-    ssd_fill_rect(w->x, w->y, 1, w->h, cfg->ssd_color_border); // Left
-    if (w->w > 0) ssd_fill_rect(w->x + w->w - 1, w->y, 1, w->h, cfg->ssd_color_border); // Right
-    if (w->h > 0) ssd_fill_rect(w->x, w->y + w->h - 1, w->w, 1, cfg->ssd_color_border); // Bottom
+    ssd_fill_rect(w->x, w->y, 1, w->h, cfg->ssd_color_border);                           // Left
+    if (w->w > 0) ssd_fill_rect(w->x + w->w - 1, w->y, 1, w->h, cfg->ssd_color_border);  // Right
+    if (w->h > 0) ssd_fill_rect(w->x, w->y + w->h - 1, w->w, 1, cfg->ssd_color_border);  // Bottom
+}
+
+static int on_fb_writable(int fd, uint32_t mask, void* data) {
+    (void)fd;
+    (void)mask;
+    (void)data;
+
+    g_comp.flip_in_flight = false;
+    if (g_comp.fb_source) {
+        wl_event_source_fd_update(g_comp.fb_source, 0);
+    }
+    wayland_send_frame_callbacks();
+    return 0;
+}
+
+static void fb_present_commit(void) {
+    CHRONOS_CP_PHASE("crep.comp", "fb_blit_end");
+    int rc = ioctl(g_comp.fb, FB_IOCTL_PRESENT_ASYNC, NULL);
+    CHRONOS_CP_PHASE("crep.comp", "fb_present_end");
+
+    if (rc == 0) {
+        g_comp.flip_in_flight = true;
+        if (g_comp.fb_source) {
+            wl_event_source_fd_update(g_comp.fb_source, WL_EVENT_WRITABLE);
+        }
+        dirty_reset();
+        g_comp.needs_present = false;
+        return;
+    }
+
+    if (rc == 1) {
+        dirty_reset();
+        g_comp.needs_present = false;
+        return;
+    }
+
+    if (rc == -EBUSY || (rc == -1 && errno == EBUSY)) {
+        g_comp.flip_in_flight = true;
+        g_comp.needs_present = true;
+        if (g_comp.fb_source) {
+            wl_event_source_fd_update(g_comp.fb_source, WL_EVENT_WRITABLE);
+        }
+        return;
+    }
+
+    if (rc == -EUNSUPPORTED || rc == -ENOTTY ||
+        (rc == -1 && (errno == EUNSUPPORTED || errno == ENOTTY))) {
+        ioctl(g_comp.fb, FB_IOCTL_PRESENT, NULL);
+        dirty_reset();
+        g_comp.needs_present = false;
+    }
 }
 
 static void composite_frame(void) {
+    if (g_comp.flip_in_flight) return;
+
     const int32_t sw = (int32_t)g_comp.info.width;
     const int32_t sh = (int32_t)g_comp.info.height;
 
@@ -897,15 +1039,113 @@ static void composite_frame(void) {
     const uint32_t dr_w = (uint32_t)(g_comp.dirty_region.x1 - g_comp.dirty_region.x0);
     const uint32_t dr_h = (uint32_t)(g_comp.dirty_region.y1 - g_comp.dirty_region.y0);
 
-    const uint32_t bg = g_comp.display_cfg.bg_color;
-    uint32_t* const first_row = &g_comp.backbuf[dr_y * (uint32_t)sw + dr_x];
-    fill_u32(first_row, bg, dr_w);
-    for (uint32_t row = dr_y + 1; row < dr_y + dr_h; row++) {
-        memcpy(&g_comp.backbuf[row * (uint32_t)sw + dr_x], first_row, dr_w * sizeof(uint32_t));
+    /* Fast-path: if the topmost visible window's opaque content covers the
+     * entire dirty rect, blit straight from w->pixels to /dev/fb0 without
+     * filling bg_color or copying 8 MB through g_comp.backbuf. If the cursor
+     * overlaps the content, blend only the tiny cursor rect via backbuf. */
+    crep_window_t* top = NULL;
+    for (int zi = g_comp.z_count - 1; zi >= 0; zi--) {
+        crep_window_t* w = &g_comp.windows[g_comp.z_order[zi]];
+        if (w->active && w->pixels && !w->minimized) {
+            top = w;
+            break;
+        }
     }
 
-    /* Composite all windows whose bounding box intersects the dirty rect.
-     * Non-dirty windows must be repainted too because we cleared their pixels. */
+    if (top) {
+        const uint32_t cx0 = top->x + top->content_x;
+        const uint32_t cy0 = top->y + top->content_y;
+        const uint32_t cx1 = cx0 + top->content_w;
+        const uint32_t cy1 = cy0 + top->content_h;
+
+        if (cx0 <= dr_x && cy0 <= dr_y && cx1 >= dr_x + dr_w && cy1 >= dr_y + dr_h) {
+            int32_t cur_x0 = 0, cur_y0 = 0, cur_x1 = 0, cur_y1 = 0;
+            bool cursor_hits_dirty = false;
+            if (!g_comp.hw_cursor && !g_comp.cursor_hidden) {
+                get_cursor_bounds(g_comp.mx, g_comp.my, &cur_x0, &cur_y0, &cur_x1, &cur_y1);
+                if (cur_x0 < 0) cur_x0 = 0;
+                if (cur_y0 < 0) cur_y0 = 0;
+                if (cur_x1 > sw) cur_x1 = sw;
+                if (cur_y1 > sh) cur_y1 = sh;
+
+                cursor_hits_dirty =
+                (cur_x0 < cur_x1 && cur_y0 < cur_y1 &&
+                    cur_x1 > (int32_t)dr_x && cur_x0 < (int32_t)(dr_x + dr_w) &&
+                    cur_y1 > (int32_t)dr_y && cur_y0 < (int32_t)(dr_y + dr_h));
+            }
+
+            if (!cursor_hits_dirty ||
+                (cur_x0 >= (int32_t)cx0 && cur_y0 >= (int32_t)cy0 &&
+                    cur_x1 <= (int32_t)cx1 && cur_y1 <= (int32_t)cy1)) {
+                top->dirty = false;
+                g_comp.prev_mx = g_comp.mx;
+                g_comp.prev_my = g_comp.my;
+
+                CHRONOS_CP_PHASE("crep.comp", "sw_compose_end");
+
+                fb_blit_t blit = {
+                    .pixels     = &top->pixels[(dr_y - cy0) * top->content_w + (dr_x - cx0)],
+                    .src_stride = top->content_w,
+                    .src_height = dr_h,
+                    .dst_x      = dr_x,
+                    .dst_y      = dr_y,
+                    .width      = dr_w,
+                    .height     = dr_h,
+                };
+                ioctl(g_comp.fb, FB_IOCTL_BLIT, &blit);
+
+                if (cursor_hits_dirty) {
+                    const uint32_t cw = (uint32_t)(cur_x1 - cur_x0);
+                    const uint32_t ch = (uint32_t)(cur_y1 - cur_y0);
+                    const uint32_t cbytes = cw * (uint32_t)sizeof(uint32_t);
+                    for (uint32_t row = (uint32_t)cur_y0; row < (uint32_t)cur_y1; row++) {
+                        memcpy(&g_comp.backbuf[row * (uint32_t)sw + (uint32_t)cur_x0],
+                               &top->pixels[(row - cy0) * top->content_w + ((uint32_t)cur_x0 - cx0)],
+                               cbytes);
+                    }
+                    backbuf_draw_cursor();
+
+                    fb_blit_t cur_blit = {
+                        .pixels     = &g_comp.backbuf[(uint32_t)cur_y0 * (uint32_t)sw + (uint32_t)cur_x0],
+                        .src_stride = (uint32_t)sw,
+                        .src_height = ch,
+                        .dst_x      = (uint32_t)cur_x0,
+                        .dst_y      = (uint32_t)cur_y0,
+                        .width      = cw,
+                        .height     = ch,
+                    };
+                    ioctl(g_comp.fb, FB_IOCTL_BLIT, &cur_blit);
+                }
+
+                fb_present_commit();
+                return;
+            }
+        }
+    }
+
+    /* Skip background fill if any visible window's bounding box completely
+     * covers the dirty rect. */
+    bool dirty_covered = false;
+    for (int zi = g_comp.z_count - 1; zi >= 0; zi--) {
+        const crep_window_t* w = &g_comp.windows[g_comp.z_order[zi]];
+        if (!w->active || !w->pixels || w->minimized) continue;
+        if (w->x <= dr_x && w->y <= dr_y &&
+            w->x + w->w >= dr_x + dr_w && w->y + w->h >= dr_y + dr_h) {
+            dirty_covered = true;
+            break;
+        }
+    }
+
+    if (!dirty_covered) {
+        const uint32_t bg = g_comp.display_cfg.bg_color;
+        uint32_t* const first_row = &g_comp.backbuf[dr_y * (uint32_t)sw + dr_x];
+        fill_u32(first_row, bg, dr_w);
+        for (uint32_t row = dr_y + 1; row < dr_y + dr_h; row++) {
+            memcpy(&g_comp.backbuf[row * (uint32_t)sw + dr_x], first_row, dr_w * sizeof(uint32_t));
+        }
+    }
+
+    /* Composite all windows whose bounding box intersects the dirty rect. */
     for (int zi = 0; zi < g_comp.z_count; zi++) {
         crep_window_t* w = &g_comp.windows[g_comp.z_order[zi]];
         if (!w->active || !w->pixels || w->minimized) continue;
@@ -917,32 +1157,35 @@ static void composite_frame(void) {
             continue;
 
         backbuf_blit_window(w);
-        if (!w->fullscreen) ssd_draw_decorations(w);
+        if (!w->fullscreen) {
+            const uint32_t cx0 = w->x + w->content_x;
+            const uint32_t cy0 = w->y + w->content_y;
+            const uint32_t cx1 = cx0 + w->content_w;
+            const uint32_t cy1 = cy0 + w->content_h;
+            if (dr_x < cx0 || dr_y < cy0 || dr_x + dr_w > cx1 || dr_y + dr_h > cy1) {
+                ssd_draw_decorations(w);
+            }
+        }
         w->dirty = false;
     }
 
-    backbuf_draw_cursor();
+    if (!g_comp.hw_cursor && !g_comp.cursor_hidden) backbuf_draw_cursor();
     g_comp.prev_mx = g_comp.mx;
     g_comp.prev_my = g_comp.my;
 
     CHRONOS_CP_PHASE("crep.comp", "sw_compose_end");
 
     fb_blit_t blit = {
-        .pixels = &g_comp.backbuf[dr_y * (uint32_t)sw + dr_x],
+        .pixels     = &g_comp.backbuf[dr_y * (uint32_t)sw + dr_x],
         .src_stride = (uint32_t)sw,
         .src_height = dr_h,
-        .dst_x = dr_x,
-        .dst_y = dr_y,
-        .width = dr_w,
-        .height = dr_h,
+        .dst_x      = dr_x,
+        .dst_y      = dr_y,
+        .width      = dr_w,
+        .height     = dr_h,
     };
     ioctl(g_comp.fb, FB_IOCTL_BLIT, &blit);
-    CHRONOS_CP_PHASE("crep.comp", "fb_blit_end");
-    ioctl(g_comp.fb, FB_IOCTL_PRESENT, NULL);
-    CHRONOS_CP_PHASE("crep.comp", "fb_present_end");
-
-    dirty_reset();
-    g_comp.needs_present = false;
+    fb_present_commit();
 }
 
 /* --- Input Handling ------------------------------------------------------- */
@@ -1075,6 +1318,8 @@ static void handle_mouse_move(
     if (g_comp.my < 0) g_comp.my = 0;
     if (g_comp.my >= (int32_t)g_comp.info.height) g_comp.my = (int32_t)g_comp.info.height - 1;
 
+    wayland_pointer_clamp_confined(&g_comp.mx, &g_comp.my);
+
     crep_window_t* prev_hover_win = g_comp.hover_btn_window;
     int prev_hover_idx = g_comp.hover_btn_idx;
     g_comp.hover_btn_window = NULL;
@@ -1128,48 +1373,13 @@ static void handle_mouse_move(
     }
 }
 
-/* --- Mouse Reader Thread -------------------------------------------------- */
-/*
- * Runs in its own unit. Blocks on read() so the main loop is never stalled
- * by /dev/mice. Events are pushed into a power-of-two ring buffer protected
- * by a mutex. Overflows are silently dropped (head wraps into tail).
- */
-static void mouse_reader_unit(uint64_t arg) {
-    (void)arg;
-    mice_event ev;
-
-    while (true) {
-        struct pollfd pfd = {.fd = g_comp.mouse, .events = POLLIN};
-        if (poll(&pfd, 1, -1) <= 0) continue;
-
-        const ssize_t n = read(g_comp.mouse, &ev, sizeof(ev));
-        if (n != (ssize_t)sizeof(ev)) continue;
-
-       // ves_mutex_lock(&g_mouse_ring.mtx);
-        const uint32_t next = (g_mouse_ring.head + 1u) & (MOUSE_BUF_SIZE - 1u);
-        if (next != g_mouse_ring.tail) {
-            /* drop on full */
-            g_mouse_ring.events[g_mouse_ring.head] = ev;
-            g_mouse_ring.head = next;
-        }
-        //ves_mutex_unlock(&g_mouse_ring.mtx);
-    }
-}
-
-static bool process_mouse(void) {
-    /* Drain ALL pending events from the ring buffer in one locked pass. */
-    mice_event events[MOUSE_BUF_SIZE];
-    size_t count = 0;
-
-   // ves_mutex_lock(&g_mouse_ring.mtx);
-    while (g_mouse_ring.tail != g_mouse_ring.head) {
-        events[count++] = g_mouse_ring.events[g_mouse_ring.tail];
-        g_mouse_ring.tail = (g_mouse_ring.tail + 1u) & (MOUSE_BUF_SIZE - 1u);
-    }
-  // ves_mutex_unlock(&g_mouse_ring.mtx);
-
+/* --- Mouse Event Handler (integrated into wl_event_loop) ------------------ */
+static bool process_mouse_events(const mice_event* events, size_t count) {
     if (count == 0) return false;
     bool moved = false;
+    bool pending_wl_motion = false;
+    int32_t rel_dx = 0;
+    int32_t rel_dy = 0;
     crep_window_t* coalesced_win = NULL;
     vbus_display_input_event_t coalesced_payload = {0};
 
@@ -1177,11 +1387,22 @@ static bool process_mouse(void) {
         const mice_event* ev = &events[i];
 
         if (ev->type == MICE_EVENT_MOVE) {
-            handle_mouse_move(ev, &coalesced_win, &coalesced_payload);
-            seat_pointer_motion(); /* Wayland: enter/leave/motion an den Client */
-            moved = true;
+            rel_dx += ev->dx;
+            rel_dy += ev->dy;
+            if (!wayland_pointer_is_locked()) {
+                handle_mouse_move(ev, &coalesced_win, &coalesced_payload);
+                moved = true;
+            }
+            pending_wl_motion = true;
             g_comp.last_buttons = ev->buttons;
             continue;
+        }
+
+        if (pending_wl_motion) {
+            seat_pointer_motion_delta(rel_dx, rel_dy);
+            rel_dx = 0;
+            rel_dy = 0;
+            pending_wl_motion = false;
         }
 
         const uint8_t pressed = (uint8_t)(ev->buttons & ~g_comp.last_buttons);
@@ -1195,7 +1416,8 @@ static bool process_mouse(void) {
          * es reicht nur Releases weiter, deren Press der Client bekam. */
         if (released) seat_pointer_buttons(released, ev->buttons);
 
-        if ((pressed & 1) && !g_comp.drag_window && !g_comp.resize_window) {
+        if ((pressed & 1) && !g_comp.drag_window && !g_comp.resize_window &&
+            !wayland_pointer_is_constrained()) {
             crep_window_t* w = find_window_at(g_comp.mx, g_comp.my);
             if (w) {
                 if (!g_comp.desktop_spawned || w->owner_realm_id != g_comp.desktop_realm_id) window_set_focus(w);
@@ -1274,16 +1496,17 @@ static bool process_mouse(void) {
         if (pressed) seat_pointer_buttons(pressed, ev->buttons);
 
         const crep_window_t* target = find_window_at(g_comp.mx, g_comp.my);
-        if (target && !target->is_wayland) { /* vbus-Fenster: alter Weg; Wayland-Fenster: oben erledigt */
+        if (target && !target->is_wayland) {
+            /* vbus-Fenster: alter Weg; Wayland-Fenster: oben erledigt */
             const int32_t lx = g_comp.mx - (int32_t)(target->x + target->content_x);
             const int32_t ly = g_comp.my - (int32_t)(target->y + target->content_y);
             if (lx >= 0 && ly >= 0 && (uint32_t)lx < target->content_w && (uint32_t)ly < target->content_h) {
                 vbus_display_input_event_t payload = {
                     .window_id = target->id,
-                    .local_x = lx,
-                    .local_y = ly,
-                    .buttons = ev->buttons,
-                    .type = (uint32_t)ev->type,
+                    .local_x   = lx,
+                    .local_y   = ly,
+                    .buttons   = ev->buttons,
+                    .type      = (uint32_t)ev->type,
                 };
 
                 vbus_signal_to(
@@ -1296,6 +1519,10 @@ static bool process_mouse(void) {
                 );
             }
         }
+    }
+
+    if (pending_wl_motion) {
+        seat_pointer_motion_delta(rel_dx, rel_dy);
     }
 
     if (coalesced_win) {
@@ -1312,17 +1539,35 @@ static bool process_mouse(void) {
     return moved;
 }
 
+static int on_mouse_readable(int fd, uint32_t mask, void* data) {
+    (void)mask;
+    (void)data;
+
+    mice_event events[MOUSE_BUF_SIZE];
+    const ssize_t n = read(fd, events, sizeof(events));
+    if (n <= 0) return 0;
+
+    const size_t count = (size_t)n / sizeof(mice_event);
+    if (process_mouse_events(events, count)) {
+        if (g_comp.hw_cursor) {
+            fb_cursor_pos_t pos = {.x = g_comp.mx, .y = g_comp.my};
+            ioctl(g_comp.fb, FB_IOCTL_CURSOR_MOVE, &pos);
+        } else if (!g_comp.cursor_hidden) {
+            dirty_expand_cursor(g_comp.prev_mx, g_comp.prev_my);
+            dirty_expand_cursor(g_comp.mx, g_comp.my);
+            g_comp.needs_present = true;
+        }
+        g_comp.prev_mx = g_comp.mx;
+        g_comp.prev_my = g_comp.my;
+    }
+    return 0;
+}
+
 /* --- Timing & Setup ------------------------------------------------------- */
 inline int64_t now_ns(void) {
     timespec_t ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1000000000LL + ts.tv_nsec;
-}
-
-static void sleep_ns(const int64_t ns) {
-    if (ns <= 0) return;
-    const timespec_t ts = {.tv_sec = ns / 1000000000LL, .tv_nsec = ns % 1000000000LL};
-    nanosleep(&ts, NULL);
 }
 
 bool load_display_config(lua_State* L, const char* path, display_config_t* cfg) {
@@ -1493,8 +1738,16 @@ int main(int argc, char* argv[]) {
         printf("[crep] dmabuf not available, SHM only\n");
     }
 
+    if (!crep_pointer_protocols_init(g_comp.wl_display)) {
+        printf("crep_pointer_protocols_init() failed\n");
+        return 1;
+    }
+
     g_comp.wl_loop = wl_display_get_event_loop(g_comp.wl_display);
     g_comp.wl_fd = wl_event_loop_get_fd(g_comp.wl_loop);
+
+    wl_event_loop_add_fd(g_comp.wl_loop, g_comp.mouse, WL_EVENT_READABLE, on_mouse_readable, NULL);
+    g_comp.fb_source = wl_event_loop_add_fd(g_comp.wl_loop, g_comp.fb, 0, on_fb_writable, NULL);
 
     CHRONOS_CP_PHASE("display", "wayland_ready");
 
@@ -1502,6 +1755,8 @@ int main(int argc, char* argv[]) {
     g_comp.my = g_comp.info.height / 2;
     g_comp.prev_mx = g_comp.mx;
     g_comp.prev_my = g_comp.my;
+
+    init_hw_cursor();
 
     const char* desktop_argv[] = {
         g_comp.display_cfg.compositor_desktop_binary,
@@ -1521,16 +1776,16 @@ int main(int argc, char* argv[]) {
     CHRONOS_CP_PHASE("display", "desktop_log_ready");
 
     spawn_config_t cfg = {
-        .stdin_handle = 0,
+        .stdin_handle  = 0,
         .stdout_handle = app_log,
         .stderr_handle = app_log,
-        .bg_realm = 1
+        .bg_realm      = 1
     };
 
     printf("chdir: %d\n", chdir("/bin"));
 
 #define TEST_CLIENT_BINARY "./classicube"
-    const char* argv1[] = { TEST_CLIENT_BINARY, "--singleplayer", NULL };
+    const char* argv1[] = {TEST_CLIENT_BINARY, "--singleplayer", NULL};
     const char* envp[] = {
         "PATH=/bin",
         "WAYLAND_DISPLAY=" WAYLAND_SOCKET_PATH,
@@ -1544,33 +1799,27 @@ int main(int argc, char* argv[]) {
         printf("[server] Test-Client gespawnt (realm_id=%lld)\n", (long long)rid);
     }
 
-  /*  const int64_t rid =
-        spawn_realm(
-            g_comp.display_cfg.compositor_desktop_binary,
-            (char**)desktop_argv,
-            (char**)desktop_envp,
-            &cfg);
+    /*  const int64_t rid =
+          spawn_realm(
+              g_comp.display_cfg.compositor_desktop_binary,
+              (char**)desktop_argv,
+              (char**)desktop_envp,
+              &cfg);
 
-    if (rid > 0) {
-        g_comp.desktop_realm_id = (RealmID)rid;
-        g_comp.desktop_spawned = true;
+      if (rid > 0) {
+          g_comp.desktop_realm_id = (RealmID)rid;
+          g_comp.desktop_spawned = true;
 
-        CHRONOS_CP_PHASE("display", "desktop_spawned");
-    } else {
-        printf("Spawning desktop failed\n");
+          CHRONOS_CP_PHASE("display", "desktop_spawned");
+      } else {
+          printf("Spawning desktop failed\n");
 
-        CHRONOS_CP_PHASE("display", "desktop_spawn_failed");
-    }*/
+          CHRONOS_CP_PHASE("display", "desktop_spawn_failed");
+      }*/
 
     //ves_mutex_init(&g_mouse_ring.mtx);
 
     CHRONOS_CP_PHASE("display", "mouse_ring_ready");
-
-    g_mouse_ring.head = 0;
-    g_mouse_ring.tail = 0;
-
-    spawn_unit(realm_id, (uint64_t)mouse_reader_unit, 0, 0);
-
     CHRONOS_CP_PHASE("display", "mouse_thread_started");
 
     dirty_reset();
@@ -1584,46 +1833,30 @@ int main(int argc, char* argv[]) {
 
     CHRONOS_CP_PHASE("display", "first_composite_done");
 
-    const uint32_t frame_ns = (1000000000LL / g_comp.display_cfg.target_fps);
-    int64_t next_frame = now_ns() + frame_ns;
-
     CHRONOS_CP_PHASE("display", "enter_main_loop");
 
     CHRONOS_SUMMARY();
     while (true) {
-        if (process_mouse()) {
-            /* Expand dirty for cursor erase (old pos) and redraw (new pos) */
-            dirty_expand_cursor(g_comp.prev_mx, g_comp.prev_my);
-            dirty_expand_cursor(g_comp.mx, g_comp.my);
-            g_comp.prev_mx = g_comp.mx;
-            g_comp.prev_my = g_comp.my;
-            g_comp.needs_present = true;
-        }
+        const int timeout_ms = -1;
 
         CHRONOS_CP_PHASE("crep.loop", "wl_dispatch_begin");
-        wl_event_loop_dispatch(g_comp.wl_loop, 0);
+        wl_event_loop_dispatch(g_comp.wl_loop, timeout_ms);
         CHRONOS_CP_PHASE("crep.loop", "wl_dispatch_end");
 
         xdg_wm_base_ping_tick();
-
         seat_pointer_refocus();
 
-        if (g_comp.needs_present) {
+        if (g_comp.needs_present && !g_comp.flip_in_flight) {
             CHRONOS_CP_PHASE("crep.loop", "composite_begin");
             composite_frame();
             CHRONOS_CP_PHASE("crep.loop", "composite_end");
         }
 
-        wayland_send_frame_callbacks();
+        if (!g_comp.flip_in_flight && !g_comp.needs_present) {
+            wayland_send_frame_callbacks();
+        }
 
         wl_display_flush_clients(g_comp.wl_display);
-
-        sleep_ns(next_frame - now_ns());
-        next_frame += frame_ns;
-        {
-            const int64_t now = now_ns();
-            if (next_frame < now) next_frame = now + frame_ns; /* drop missed frames */
-        }
     }
 
     return 0;

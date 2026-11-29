@@ -22,10 +22,18 @@
 #ifndef VESPERAOS_CREPUSCULUM_WAYLAND_H
 #define VESPERAOS_CREPUSCULUM_WAYLAND_H
 
+#include <stdint.h>
+
 #define SEAT_VERSION 5
 #define OUTPUT_VERSION 4
 
-void seat_pointer_motion(void);
+bool crep_pointer_protocols_init(struct wl_display* display);
+
+void seat_pointer_motion_delta(int32_t dx, int32_t dy);
+void wayland_pointer_constraints_update(void);
+bool wayland_pointer_is_locked(void);
+bool wayland_pointer_is_constrained(void);
+void wayland_pointer_clamp_confined(int32_t* mx, int32_t* my);
 
 void seat_pointer_buttons(uint8_t changed, uint8_t now);
 
