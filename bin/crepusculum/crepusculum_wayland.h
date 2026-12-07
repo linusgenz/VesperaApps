@@ -55,4 +55,10 @@ void wayland_frame_callbacks_detach(crep_window_t* w);
 
 bool crep_dmabuf_init(struct wl_display* display);
 
+bool crep_keyboard_init(void);
+void seat_keyboard_key(uint32_t evdev_key, uint8_t action, uint32_t kbd_mods, uint64_t timestamp_ns);
+void kbd_set_focus(crep_window_t* w);
+void kbd_clear_focus(void);
+void kbd_window_gone(const crep_window_t* w);
+
 #endif //VESPERAOS_CREPUSCULUM_WAYLAND_H

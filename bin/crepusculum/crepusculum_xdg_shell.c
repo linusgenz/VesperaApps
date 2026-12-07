@@ -76,7 +76,7 @@ static void xdg_toplevel_iface_move(struct wl_client* client, struct wl_resource
                                      struct wl_resource* seat, uint32_t serial) {
     (void)client; (void)seat; (void)serial;
     crep_window_t* w = wl_resource_get_user_data(resource);
-    if (!w || w->maximized) return;
+    if (!w || w->maximized || w->fullscreen) return;
     /* Analog zum bestehenden SSD-Drag-Pfad in process_mouse(): Grab an
      * aktueller Mausposition beginnen. Client hat i.d.R. selbst gerade
      * einen Button-Press-Serial dafuer -- wir nutzen einfach die aktuelle
@@ -105,7 +105,7 @@ static void xdg_toplevel_iface_resize(struct wl_client* client, struct wl_resour
                                        struct wl_resource* seat, uint32_t serial, uint32_t edges) {
     (void)client; (void)seat; (void)serial;
     crep_window_t* w = wl_resource_get_user_data(resource);
-    if (!w || w->maximized) return;
+    if (!w || w->maximized || w->fullscreen) return;
 
     const resize_edge_t edge = xdg_edges_to_resize_edge(edges);
     if (edge == RESIZE_NONE) return;
@@ -144,14 +144,16 @@ static void xdg_toplevel_iface_unset_maximized(struct wl_client* client, struct 
 
 static void xdg_toplevel_iface_set_fullscreen(struct wl_client* client, struct wl_resource* resource,
                                                struct wl_resource* output) {
-    (void)client; (void)resource; (void)output;
-    /* Fullscreen-Handling folgt in einem spaeteren Schritt -- der bestehende
-     * w->fullscreen-Pfad ist bisher nur fuer VBUS_DISP_FLAG_FULLSCREEN beim
-     * Erzeugen verdrahtet, nicht fuer nachtraegliches Umschalten. */
+    (void)client; (void)output;
+    printf("xdg_toplevel_iface_set_fullscreen called\n");
+    crep_window_t* w = wl_resource_get_user_data(resource);
+    if (w) window_set_fullscreen(w, true);
 }
 
 static void xdg_toplevel_iface_unset_fullscreen(struct wl_client* client, struct wl_resource* resource) {
-    (void)client; (void)resource;
+    (void)client;
+    crep_window_t* w = wl_resource_get_user_data(resource);
+    if (w) window_set_fullscreen(w, false);
 }
 
 static void xdg_toplevel_iface_set_minimized(struct wl_client* client, struct wl_resource* resource) {

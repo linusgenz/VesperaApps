@@ -39,6 +39,7 @@
 #include "dma-buf.h"
 #include "errno.h"
 #include <immintrin.h>
+#include <vespera/dev/kbd.h>
 
 #include "chronos.h"
 
@@ -240,14 +241,20 @@ static void wl_surface_iface_commit(struct wl_client* client, struct wl_resource
         dirty_expand_window(w);
         w->content_w = (uint32_t)bw;
         w->content_h = (uint32_t)bh;
-        w->w = w->content_w + (uint32_t)(g_comp.display_cfg.ssd_border_w * 2);
-        w->h = w->content_h + (uint32_t)(g_comp.display_cfg.ssd_titlebar_h + g_comp.display_cfg.ssd_border_w);
+        if (w->fullscreen) {
+            w->w = w->content_w;
+            w->h = w->content_h;
+        } else {
+            w->w = w->content_w + (uint32_t)(g_comp.display_cfg.ssd_border_w * 2);
+            w->h = w->content_h + (uint32_t)(g_comp.display_cfg.ssd_titlebar_h + g_comp.display_cfg.ssd_border_w);
+        }
         if (window_resize_shm(w) < 0 || !w->pixels || w->pixels == MAP_FAILED) {
             printf("[crep] wayland: window_resize_shm fehlgeschlagen (%dx%d)\n", bw, bh);
             wl_buffer_send_release(w->wl_buffer_res);
             w->wl_buffer_res = NULL;
             return;
         }
+        dirty_expand_window(w); /* Mark new bounds as dirty */
     }
 
     CHRONOS_CP_PHASE("crep.commit", "buf_copy_begin");
@@ -1128,6 +1135,303 @@ static void wl_pointer_resource_destroy(struct wl_resource* resource) {
     }
 }
 
+/* --- wl_keyboard & XKB v1 Keymap --------------------------------------------- */
+
+#define MAX_KEYBOARD_RES 16
+#define MAX_PRESSED_KEYS 32
+#define KBD_KEYMAP_SHM   "/crep_xkb_keymap"
+
+static struct wl_resource* g_kbd_res[MAX_KEYBOARD_RES];
+static int g_kbd_res_count = 0;
+
+static int g_keymap_fd = -1;
+static uint32_t g_keymap_size = 0;
+
+static uint32_t g_pressed_keys[MAX_PRESSED_KEYS];
+static int g_pressed_count = 0;
+
+static uint32_t g_mods_depressed = 0;
+static uint32_t g_mods_locked = 0;
+
+static const char g_xkb_keymap_str[] =
+    "xkb_keymap {\n"
+    "xkb_keycodes \"evdev\" {\n"
+    "  minimum = 8;\n"
+    "  maximum = 255;\n"
+    "  <ESC>  = 9;\n"
+    "  <AE01> = 10; <AE02> = 11; <AE03> = 12; <AE04> = 13; <AE05> = 14;\n"
+    "  <AE06> = 15; <AE07> = 16; <AE08> = 17; <AE09> = 18; <AE10> = 19;\n"
+    "  <AE11> = 20; <AE12> = 21; <BKSP> = 22; <TAB>  = 23;\n"
+    "  <AD01> = 24; <AD02> = 25; <AD03> = 26; <AD04> = 27; <AD05> = 28;\n"
+    "  <AD06> = 29; <AD07> = 30; <AD08> = 31; <AD09> = 32; <AD10> = 33;\n"
+    "  <AD11> = 34; <AD12> = 35; <RTRN> = 36; <LCTL> = 37;\n"
+    "  <AC01> = 38; <AC02> = 39; <AC03> = 40; <AC04> = 41; <AC05> = 42;\n"
+    "  <AC06> = 43; <AC07> = 44; <AC08> = 45; <AC09> = 46; <AC10> = 47;\n"
+    "  <AC11> = 48; <TLDE> = 49; <LFSH> = 50; <BKSL> = 51;\n"
+    "  <AB01> = 52; <AB02> = 53; <AB03> = 54; <AB04> = 55; <AB05> = 56;\n"
+    "  <AB06> = 57; <AB07> = 58; <AB08> = 59; <AB09> = 60; <AB10> = 61;\n"
+    "  <RTSH> = 62; <KPMU> = 63; <LALT> = 64; <SPCE> = 65; <CAPS> = 66;\n"
+    "  <FK01> = 67; <FK02> = 68; <FK03> = 69; <FK04> = 70; <FK05> = 71;\n"
+    "  <FK06> = 72; <FK07> = 73; <FK08> = 74; <FK09> = 75; <FK10> = 76;\n"
+    "  <NMLK> = 77; <SCLK> = 78;\n"
+    "  <KP7>  = 79; <KP8>  = 80; <KP9>  = 81; <KPSU> = 82;\n"
+    "  <KP4>  = 83; <KP5>  = 84; <KP6>  = 85; <KPAD> = 86;\n"
+    "  <KP1>  = 87; <KP2>  = 88; <KP3>  = 89; <KP0>  = 90; <KPDL> = 91;\n"
+    "  <LSGT> = 94; <FK11> = 95; <FK12> = 96;\n"
+    "  <KPEN> = 104; <RCTL> = 105; <KPDV> = 106; <PRSC> = 107; <RALT> = 108;\n"
+    "  <HOME> = 110; <UP>   = 111; <PGUP> = 112; <LEFT> = 113; <RGHT> = 114;\n"
+    "  <END>  = 115; <DOWN> = 116; <PGDN> = 117; <INS>  = 118; <DELE> = 119;\n"
+    "  <PAUS> = 127; <LWIN> = 133; <RWIN> = 134;\n"
+    "};\n"
+    "xkb_types \"basic\" {\n"
+    "  virtual_modifiers NumLock;\n"
+    "  type \"ONE_LEVEL\" {\n"
+    "    modifiers = none;\n"
+    "  };\n"
+    "  type \"TWO_LEVEL\" {\n"
+    "    modifiers = Shift;\n"
+    "    map[Shift] = Level2;\n"
+    "  };\n"
+    "  type \"ALPHABETIC\" {\n"
+    "    modifiers = Shift+Lock;\n"
+    "    map[Shift] = Level2;\n"
+    "    map[Lock]  = Level2;\n"
+    "  };\n"
+    "  type \"KEYPAD\" {\n"
+    "    modifiers = Shift+NumLock;\n"
+    "    map[Shift]   = Level2;\n"
+    "    map[NumLock] = Level2;\n"
+    "  };\n"
+    "};\n"
+    "xkb_compatibility \"basic\" {\n"
+    "  virtual_modifiers NumLock;\n"
+    "  interpret Num_Lock+AnyOf(all) { virtualModifier = NumLock; };\n"
+    "};\n"
+    "xkb_symbols \"us\" {\n"
+    "  key <ESC>  { [ Escape ] };\n"
+    "  key <AE01> { [ 1, exclam ] };       key <AE02> { [ 2, at ] };\n"
+    "  key <AE03> { [ 3, numbersign ] };   key <AE04> { [ 4, dollar ] };\n"
+    "  key <AE05> { [ 5, percent ] };      key <AE06> { [ 6, asciicircum ] };\n"
+    "  key <AE07> { [ 7, ampersand ] };    key <AE08> { [ 8, asterisk ] };\n"
+    "  key <AE09> { [ 9, parenleft ] };    key <AE10> { [ 0, parenright ] };\n"
+    "  key <AE11> { [ minus, underscore ] };\n"
+    "  key <AE12> { [ equal, plus ] };\n"
+    "  key <BKSP> { [ BackSpace ] };       key <TAB>  { [ Tab, ISO_Left_Tab ] };\n"
+    "  key <AD01> { [ q, Q ] }; key <AD02> { [ w, W ] }; key <AD03> { [ e, E ] };\n"
+    "  key <AD04> { [ r, R ] }; key <AD05> { [ t, T ] }; key <AD06> { [ y, Y ] };\n"
+    "  key <AD07> { [ u, U ] }; key <AD08> { [ i, I ] }; key <AD09> { [ o, O ] };\n"
+    "  key <AD10> { [ p, P ] };\n"
+    "  key <AD11> { [ bracketleft, braceleft ] };\n"
+    "  key <AD12> { [ bracketright, braceright ] };\n"
+    "  key <RTRN> { [ Return ] };          key <LCTL> { [ Control_L ] };\n"
+    "  key <AC01> { [ a, A ] }; key <AC02> { [ s, S ] }; key <AC03> { [ d, D ] };\n"
+    "  key <AC04> { [ f, F ] }; key <AC05> { [ g, G ] }; key <AC06> { [ h, H ] };\n"
+    "  key <AC07> { [ j, J ] }; key <AC08> { [ k, K ] }; key <AC09> { [ l, L ] };\n"
+    "  key <AC10> { [ semicolon, colon ] };\n"
+    "  key <AC11> { [ apostrophe, quotedbl ] };\n"
+    "  key <TLDE> { [ grave, asciitilde ] };\n"
+    "  key <LFSH> { [ Shift_L ] };\n"
+    "  key <BKSL> { [ backslash, bar ] };\n"
+    "  key <AB01> { [ z, Z ] }; key <AB02> { [ x, X ] }; key <AB03> { [ c, C ] };\n"
+    "  key <AB04> { [ v, V ] }; key <AB05> { [ b, B ] }; key <AB06> { [ n, N ] };\n"
+    "  key <AB07> { [ m, M ] };\n"
+    "  key <AB08> { [ comma, less ] };\n"
+    "  key <AB09> { [ period, greater ] };\n"
+    "  key <AB10> { [ slash, question ] };\n"
+    "  key <RTSH> { [ Shift_R ] };         key <KPMU> { [ KP_Multiply ] };\n"
+    "  key <LALT> { [ Alt_L ] };           key <SPCE> { [ space ] };\n"
+    "  key <CAPS> { [ Caps_Lock ] };\n"
+    "  key <FK01> { [ F1 ] };  key <FK02> { [ F2 ] };  key <FK03> { [ F3 ] };\n"
+    "  key <FK04> { [ F4 ] };  key <FK05> { [ F5 ] };  key <FK06> { [ F6 ] };\n"
+    "  key <FK07> { [ F7 ] };  key <FK08> { [ F8 ] };  key <FK09> { [ F9 ] };\n"
+    "  key <FK10> { [ F10 ] }; key <FK11> { [ F11 ] }; key <FK12> { [ F12 ] };\n"
+    "  key <NMLK> { [ Num_Lock ] };        key <SCLK> { [ Scroll_Lock ] };\n"
+    "  key <KP7>  { [ KP_Home, KP_7 ] };   key <KP8>  { [ KP_Up, KP_8 ] };\n"
+    "  key <KP9>  { [ KP_Prior, KP_9 ] };  key <KPSU> { [ KP_Subtract ] };\n"
+    "  key <KP4>  { [ KP_Left, KP_4 ] };   key <KP5>  { [ KP_Begin, KP_5 ] };\n"
+    "  key <KP6>  { [ KP_Right, KP_6 ] };  key <KPAD> { [ KP_Add ] };\n"
+    "  key <KP1>  { [ KP_End, KP_1 ] };    key <KP2>  { [ KP_Down, KP_2 ] };\n"
+    "  key <KP3>  { [ KP_Next, KP_3 ] };   key <KP0>  { [ KP_Insert, KP_0 ] };\n"
+    "  key <KPDL> { [ KP_Delete, KP_Decimal ] };\n"
+    "  key <LSGT> { [ less, greater ] };\n"
+    "  key <KPEN> { [ KP_Enter ] };        key <RCTL> { [ Control_R ] };\n"
+    "  key <KPDV> { [ KP_Divide ] };       key <PRSC> { [ Print ] };\n"
+    "  key <RALT> { [ Alt_R ] };\n"
+    "  key <HOME> { [ Home ] };            key <UP>   { [ Up ] };\n"
+    "  key <PGUP> { [ Prior ] };           key <LEFT> { [ Left ] };\n"
+    "  key <RGHT> { [ Right ] };           key <END>  { [ End ] };\n"
+    "  key <DOWN> { [ Down ] };            key <PGDN> { [ Next ] };\n"
+    "  key <INS>  { [ Insert ] };          key <DELE> { [ Delete ] };\n"
+    "  key <PAUS> { [ Pause ] };\n"
+    "  key <LWIN> { [ Super_L ] };         key <RWIN> { [ Super_R ] };\n"
+    "  modifier_map Shift   { <LFSH>, <RTSH> };\n"
+    "  modifier_map Lock    { <CAPS> };\n"
+    "  modifier_map Control { <LCTL>, <RCTL> };\n"
+    "  modifier_map Mod1    { <LALT>, <RALT> };\n"
+    "  modifier_map Mod2    { <NMLK> };\n"
+    "  modifier_map Mod4    { <LWIN>, <RWIN> };\n"
+    "};\n"
+    "};\n";
+
+bool crep_keyboard_init(void) {
+    g_keymap_size = (uint32_t)sizeof(g_xkb_keymap_str);
+    g_keymap_fd = shm_open(KBD_KEYMAP_SHM, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (g_keymap_fd < 0 || ftruncate(g_keymap_fd, g_keymap_size) < 0) {
+        printf("[crep] kbd: keymap shm failed\n");
+        if (g_keymap_fd >= 0) close(g_keymap_fd);
+        g_keymap_fd = -1;
+        return false;
+    }
+
+    void* map = mmap(NULL, g_keymap_size, PROT_READ | PROT_WRITE, MAP_SHARED, g_keymap_fd, 0);
+    if (map == MAP_FAILED) {
+        printf("[crep] kbd: keymap mmap failed\n");
+        close(g_keymap_fd);
+        g_keymap_fd = -1;
+        shm_unlink(KBD_KEYMAP_SHM);
+        return false;
+    }
+
+    memcpy(map, g_xkb_keymap_str, g_keymap_size);
+    munmap(map, g_keymap_size);
+    shm_unlink(KBD_KEYMAP_SHM);
+    return true;
+}
+
+static uint32_t kbd_mods_to_xkb_depressed(uint32_t m) {
+    uint32_t xkb = 0;
+    if (m & KBD_MOD_SHIFT) xkb |= (1u << 0); /* Shift */
+    if (m & KBD_MOD_CTRL)  xkb |= (1u << 2); /* Control */
+    if (m & KBD_MOD_ALT)   xkb |= (1u << 3); /* Mod1 */
+    if (m & KBD_MOD_SUPER) xkb |= (1u << 6); /* Mod4 */
+    return xkb;
+}
+
+static void kbd_fill_pressed_array(struct wl_array* keys) {
+    wl_array_init(keys);
+    for (int i = 0; i < g_pressed_count; i++) {
+        uint32_t* k = wl_array_add(keys, sizeof(uint32_t));
+        if (k) *k = g_pressed_keys[i];
+    }
+}
+
+static void kbd_track_pressed(uint32_t key, bool pressed) {
+    if (pressed) {
+        for (int i = 0; i < g_pressed_count; i++) {
+            if (g_pressed_keys[i] == key) return;
+        }
+        if (g_pressed_count < MAX_PRESSED_KEYS) {
+            g_pressed_keys[g_pressed_count++] = key;
+        }
+    } else {
+        for (int i = 0; i < g_pressed_count; i++) {
+            if (g_pressed_keys[i] == key) {
+                g_pressed_keys[i] = g_pressed_keys[--g_pressed_count];
+                return;
+            }
+        }
+    }
+}
+
+void kbd_clear_focus(void) {
+    crep_window_t* w = g_comp.kbd_focus;
+    if (!w) return;
+
+    if (w->active && w->id == g_comp.kbd_focus_id && w->wl_surface_res) {
+        struct wl_client* c = ptr_client_of(w);
+        const uint32_t serial = input_next_serial();
+        for (int i = 0; i < g_kbd_res_count; i++) {
+            if (wl_resource_get_client(g_kbd_res[i]) != c) continue;
+            wl_keyboard_send_leave(g_kbd_res[i], serial, w->wl_surface_res);
+        }
+    }
+
+    g_comp.kbd_focus = NULL;
+    g_comp.kbd_focus_id = 0;
+}
+
+void kbd_set_focus(crep_window_t* w) {
+    if (g_comp.kbd_focus == w && (!w || w->id == g_comp.kbd_focus_id)) return;
+
+    kbd_clear_focus();
+    if (!ptr_window_eligible(w)) return;
+
+    g_comp.kbd_focus = w;
+    g_comp.kbd_focus_id = w->id;
+
+    struct wl_client* c = ptr_client_of(w);
+    struct wl_array keys;
+    kbd_fill_pressed_array(&keys);
+
+    const uint32_t serial = input_next_serial();
+    for (int i = 0; i < g_kbd_res_count; i++) {
+        if (wl_resource_get_client(g_kbd_res[i]) != c) continue;
+        wl_keyboard_send_enter(g_kbd_res[i], serial, w->wl_surface_res, &keys);
+        wl_keyboard_send_modifiers(g_kbd_res[i], serial, g_mods_depressed, 0, g_mods_locked, 0);
+    }
+
+    wl_array_release(&keys);
+}
+
+void kbd_window_gone(const crep_window_t* w) {
+    if (g_comp.kbd_focus != w) return;
+    g_comp.kbd_focus = NULL;
+    g_comp.kbd_focus_id = 0;
+}
+
+void seat_keyboard_key(uint32_t evdev_key, uint8_t action, uint32_t kbd_mods, uint64_t timestamp_ns) {
+    /* Wayland wl_keyboard.key kennt nur RELEASED (0) und PRESSED (1);
+     * Key-Repeat machen Clients selbst anhand von repeat_info. */
+    if (action == KBD_ACTION_REPEAT) return;
+
+    const bool pressed = (action == KBD_ACTION_PRESS);
+    kbd_track_pressed(evdev_key, pressed);
+
+    const uint32_t new_depressed = kbd_mods_to_xkb_depressed(kbd_mods);
+    uint32_t new_locked = g_mods_locked;
+    if (pressed) {
+        if (evdev_key == 58) new_locked ^= (1u << 1); /* KEY_CAPSLOCK -> Lock */
+        if (evdev_key == 69) new_locked ^= (1u << 4); /* KEY_NUMLOCK  -> Mod2 */
+    }
+    const bool mods_changed = (new_depressed != g_mods_depressed || new_locked != g_mods_locked);
+    g_mods_depressed = new_depressed;
+    g_mods_locked = new_locked;
+
+    crep_window_t* w = g_comp.kbd_focus;
+    if (!w || !w->active || w->id != g_comp.kbd_focus_id || !w->wl_surface_res) return;
+
+    struct wl_client* c = ptr_client_of(w);
+    const uint32_t serial = input_next_serial();
+    const uint32_t t = timestamp_ns ? (uint32_t)(timestamp_ns / 1000000ULL) : input_time_ms();
+    const uint32_t st = pressed ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED;
+
+    for (int i = 0; i < g_kbd_res_count; i++) {
+        if (wl_resource_get_client(g_kbd_res[i]) != c) continue;
+        wl_keyboard_send_key(g_kbd_res[i], serial, t, evdev_key, st);
+        if (mods_changed) {
+            wl_keyboard_send_modifiers(g_kbd_res[i], serial, g_mods_depressed, 0, g_mods_locked, 0);
+        }
+    }
+}
+
+static void wl_keyboard_iface_release(struct wl_client* client, struct wl_resource* resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static const struct wl_keyboard_interface wl_keyboard_impl = {
+    .release = wl_keyboard_iface_release,
+};
+
+static void wl_keyboard_resource_destroy(struct wl_resource* resource) {
+    for (int i = 0; i < g_kbd_res_count; i++) {
+        if (g_kbd_res[i] == resource) {
+            g_kbd_res[i] = g_kbd_res[--g_kbd_res_count];
+            return;
+        }
+    }
+}
+
 /* --- wl_seat resource -------------------------------------------------------- */
 static void seat_iface_get_pointer(struct wl_client* client, struct wl_resource* resource, uint32_t id) {
     if (g_ptr_res_count >= MAX_POINTER_RES) {
@@ -1158,10 +1462,40 @@ static void seat_iface_get_pointer(struct wl_client* client, struct wl_resource*
 }
 
 static void seat_iface_get_keyboard(struct wl_client* client, struct wl_resource* resource, uint32_t id) {
-    (void)client; (void)resource; (void)id;
-    /* Keine Keyboard-Capability announced -- Clients duerfen das laut Protokoll
-     * dann auch nicht aufrufen (-> Protokollfehler beim Client-Aufrufer). */
-    wl_resource_post_error(resource, WL_SEAT_ERROR_MISSING_CAPABILITY, "wl_seat hat keine Keyboard-Capability");
+    if (g_comp.kbd < 0 || g_keymap_fd < 0) {
+        wl_resource_post_error(resource, WL_SEAT_ERROR_MISSING_CAPABILITY, "wl_seat hat keine Keyboard-Capability");
+        return;
+    }
+    if (g_kbd_res_count >= MAX_KEYBOARD_RES) {
+        wl_resource_post_no_memory(resource);
+        return;
+    }
+
+    const int ver = wl_resource_get_version(resource);
+    struct wl_resource* kbd = wl_resource_create(client, &wl_keyboard_interface, ver, id);
+    if (!kbd) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(kbd, &wl_keyboard_impl, NULL, wl_keyboard_resource_destroy);
+    g_kbd_res[g_kbd_res_count++] = kbd;
+
+    wl_keyboard_send_keymap(kbd, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, g_keymap_fd, g_keymap_size);
+    if (ver >= WL_KEYBOARD_REPEAT_INFO_SINCE_VERSION) {
+        wl_keyboard_send_repeat_info(kbd, 25, 400);
+    }
+
+    /* Late-Bind: Fenster hat bereits Fokus -> enter + modifiers nachliefern */
+    crep_window_t* w = g_comp.kbd_focus;
+    if (w && w->active && w->id == g_comp.kbd_focus_id && w->wl_surface_res &&
+        wl_resource_get_client(w->wl_surface_res) == client) {
+        struct wl_array keys;
+        kbd_fill_pressed_array(&keys);
+        const uint32_t serial = input_next_serial();
+        wl_keyboard_send_enter(kbd, serial, w->wl_surface_res, &keys);
+        wl_keyboard_send_modifiers(kbd, serial, g_mods_depressed, 0, g_mods_locked, 0);
+        wl_array_release(&keys);
+        }
 }
 
 static void seat_iface_get_touch(struct wl_client* client, struct wl_resource* resource, uint32_t id) {
@@ -1190,10 +1524,11 @@ void wl_seat_bind(struct wl_client* client, void* data, uint32_t version, uint32
     }
     wl_resource_set_implementation(resource, &wl_seat_impl, NULL, NULL);
 
-    wl_seat_send_capabilities(resource, WL_SEAT_CAPABILITY_POINTER);
+    uint32_t caps = WL_SEAT_CAPABILITY_POINTER;
+    if (g_comp.kbd >= 0 && g_keymap_fd >= 0) caps |= WL_SEAT_CAPABILITY_KEYBOARD;
+    wl_seat_send_capabilities(resource, caps);
     if (version >= WL_SEAT_NAME_SINCE_VERSION) wl_seat_send_name(resource, "seat0");
 }
-
 
 /* --- Wayland: wl_compositor -------------------------------------------------- */
 

@@ -39,8 +39,11 @@
 #include "window_minimize_symbolic_16px.h"
 #include "xcursor_loader.h"
 #include "fcntl.h"
+#include <vespera/dev/kbd.h>
 
 #define WAYLAND_SOCKET_PATH "/tmp/wayland-0"
+
+#define KBD_BUF_SIZE 64
 
 #define MICE_BTN_LEFT   (1u << 0)
 #define MICE_BTN_RIGHT  (1u << 1)
@@ -274,11 +277,15 @@ static void z_raise(int slot) {
     if (pos < 0) return;
 
     int top = g_comp.z_count - 1;
-    while (top > pos) {
-        if (g_comp.windows[g_comp.z_order[top]].flags & VBUS_DISP_FLAG_TOPMOST)
-            top--;
-        else
-            break;
+    if (!w->fullscreen) {
+        if (!w->fullscreen) {
+            while (top > pos) {
+                if (g_comp.windows[g_comp.z_order[top]].flags & VBUS_DISP_FLAG_TOPMOST)
+                    top--;
+                else
+                    break;
+            }
+        }
     }
 
     if (pos != top) {
@@ -324,6 +331,14 @@ int window_alloc_shm(crep_window_t* w) {
 void window_free_shm(crep_window_t* w) {
     if (w->sync && w->sync != MAP_FAILED) munmap(w->sync, sizeof(crep_sync_t));
     if (w->pixels && w->pixels != (void*)MAP_FAILED) munmap(w->pixels, (size_t)w->content_w * w->content_h * CREP_BPP);
+    if (w->sync_shm >= 0) {
+        close(w->sync_shm);
+        w->sync_shm = -1;
+    }
+    if (w->fb_shm >= 0) {
+        close(w->fb_shm);
+        w->fb_shm = -1;
+    }
     shm_unlink(w->sync_shm_name);
     shm_unlink(w->fb_shm_name);
     w->sync = NULL;
@@ -366,9 +381,12 @@ static void wayland_send_configure(crep_window_t* w, uint32_t content_w, uint32_
     if (!w || !w->is_wayland || !w->xdg_toplevel_res || !w->xdg_surface_res) return;
 
     /* Solange der Client noch keinen echten Buffer geliefert hat, sind
-     * content_w/content_h nur Platzhalter (1x1) -- die duerfen NIE als
-     * Groessenvorschlag rausgehen, sonst schrumpft das Fenster auf 1x1. */
-    if (!w->has_buffer) {
+     * content_w/content_h bei normalen Floating-Fenstern nur Platzhalter (1x1) --
+     * die duerfen NIE als Groessenvorschlag rausgehen, sonst schrumpft das Fenster
+     * auf 1x1. Bei fullscreen/maximized sind dagegen bereits die echten Zielmasse
+     * (Monitor- bzw. Work-Area-Groesse) gesetzt, die der Client im Configure
+     * erhalten muss. */
+    if (!w->has_buffer && !w->fullscreen && !w->maximized) {
         content_w = 0;
         content_h = 0;
     }
@@ -378,7 +396,10 @@ static void wayland_send_configure(crep_window_t* w, uint32_t content_w, uint32_
     struct wl_array states;
     wl_array_init(&states);
 
-    if (w->maximized) {
+    if (w->fullscreen) {
+        uint32_t* s = wl_array_add(&states, sizeof(uint32_t));
+        if (s) *s = XDG_TOPLEVEL_STATE_FULLSCREEN;
+    } else if (w->maximized) {
         uint32_t* s = wl_array_add(&states, sizeof(uint32_t));
         if (s) *s = XDG_TOPLEVEL_STATE_MAXIMIZED;
     }
@@ -479,6 +500,7 @@ void window_minimize(crep_window_t* w) {
     g_comp.needs_present = true;
 
     if (g_comp.ptr_focus == w) ptr_clear_focus(); /* leave, solange Surface noch lebt */
+    if (g_comp.kbd_focus == w) kbd_clear_focus();
 
     if (g_comp.focused_window == w) {
         g_comp.focused_window = NULL;
@@ -494,6 +516,57 @@ void window_minimize(crep_window_t* w) {
             VBUS_IFACE_DISPLAY, VBUS_DISP_WINDOW_MINIMIZED, realm_id, g_comp.desktop_realm_id, &notif, sizeof(notif)
         );
     }
+}
+
+void window_set_fullscreen(crep_window_t* w, bool fullscreen) {
+    printf("window_set_fullscreen called\n");
+    if (!w || w->fullscreen == fullscreen) return;
+    if (g_comp.drag_window == w) g_comp.drag_window = NULL;
+    if (g_comp.resize_window == w) g_comp.resize_window = NULL;
+
+    dirty_expand_window(w);
+
+    if (fullscreen) {
+        if (!w->maximized) {
+            w->saved_x = w->x;
+            w->saved_y = w->y;
+            w->saved_w = w->w;
+            w->saved_h = w->h;
+            w->saved_content_w = w->content_w;
+            w->saved_content_h = w->content_h;
+        }
+        w->fullscreen = true;
+        w->x = 0;
+        w->y = 0;
+        w->w = g_comp.info.width;
+        w->h = g_comp.info.height;
+        w->content_x = 0;
+        w->content_y = 0;
+        w->content_w = g_comp.info.width;
+        w->content_h = g_comp.info.height;
+        if (w->active) z_raise(w_slot(w));
+    } else {
+        w->fullscreen = false;
+        if (w->maximized) {
+            window_apply_maximize(w);
+            dirty_expand_window(w);
+            g_comp.needs_present = true;
+            return;
+        }
+        w->x = w->saved_x;
+        w->y = w->saved_y;
+        w->w = w->saved_w;
+        w->h = w->saved_h;
+        w->content_x = (uint32_t)g_comp.display_cfg.ssd_border_w;
+        w->content_y = (uint32_t)g_comp.display_cfg.ssd_titlebar_h;
+        w->content_w = w->saved_content_w;
+        w->content_h = w->saved_content_h;
+    }
+
+    window_resize_shm(w);
+    window_notify_configure(w);
+    dirty_expand_window(w);
+    g_comp.needs_present = true;
 }
 
 static void window_restore(crep_window_t* w) {
@@ -569,6 +642,7 @@ void window_set_focus(crep_window_t* w) {
         );
     }
     g_comp.needs_present = true;
+    kbd_set_focus(w);
     wayland_pointer_constraints_update();
 }
 
@@ -583,6 +657,7 @@ static void window_focus_next(void) {
     }
 
     g_comp.focused_window = NULL;
+    kbd_clear_focus();
     if (g_comp.desktop_spawned) {
         const vbus_display_window_focused_t notif = {.window_id = 0, .prev_window_id = 0};
         vbus_signal_to(
@@ -600,6 +675,7 @@ void wayland_window_teardown(crep_window_t* w) {
     dirty_expand_window(w);
     window_free_shm(w);
     ptr_window_gone(w); /* kein leave: die Surface stirbt ohnehin mit */
+    kbd_window_gone(w);
 
     if (g_comp.resize_window == w) g_comp.resize_window = NULL;
     if (g_comp.drag_window == w) g_comp.drag_window = NULL;
@@ -966,6 +1042,8 @@ static void ssd_draw_decorations(crep_window_t* w) {
     if (w->h > 0) ssd_fill_rect(w->x, w->y + w->h - 1, w->w, 1, cfg->ssd_color_border);  // Bottom
 }
 
+static void composite_frame(void);
+
 static int on_fb_writable(int fd, uint32_t mask, void* data) {
     (void)fd;
     (void)mask;
@@ -976,6 +1054,10 @@ static int on_fb_writable(int fd, uint32_t mask, void* data) {
         wl_event_source_fd_update(g_comp.fb_source, 0);
     }
     wayland_send_frame_callbacks();
+
+    if (g_comp.needs_present) {
+        composite_frame();
+    }
     return 0;
 }
 
@@ -1563,6 +1645,21 @@ static int on_mouse_readable(int fd, uint32_t mask, void* data) {
     return 0;
 }
 
+static int on_kbd_readable(int fd, uint32_t mask, void* data) {
+    (void)mask;
+    (void)data;
+
+    kbd_event events[KBD_BUF_SIZE];
+    const ssize_t n = read(fd, events, sizeof(events));
+    if (n <= 0) return 0;
+
+    const size_t count = (size_t)n / sizeof(kbd_event);
+    for (size_t i = 0; i < count; i++) {
+        seat_keyboard_key(events[i].keycode, events[i].action, events[i].modifiers, events[i].timestamp_ns);
+    }
+    return 0;
+}
+
 /* --- Timing & Setup ------------------------------------------------------- */
 inline int64_t now_ns(void) {
     timespec_t ts;
@@ -1646,9 +1743,21 @@ int main(int argc, char* argv[]) {
 
     g_comp.fb = open("/dev/fb0", O_RDONLY);
     g_comp.mouse = open("/dev/mice", O_RDONLY);
+    g_comp.kbd = open("/dev/kbd", O_RDONLY);
+    if (g_comp.kbd < 0) {
+        printf("[crep] /dev/kbd not available, starting without a keyboard\n");
+    }
+    if (g_comp.mouse < 0) {
+        printf("[crep] /dev/mice not available, starting without a mouse\n");
+    }
 
-    if ((int64_t)g_comp.fb == -1 || (int64_t)g_comp.mouse == -1)
+    if ((int64_t)g_comp.fb == -1)
         return 1;
+
+    if (ioctl(g_comp.fb, FB_IOCTL_ACQUIRE, NULL) < 0) {
+        printf("[crep] FB_IOCTL_ACQUIRE failed (another display master active?)\n");
+        return 1;
+    }
 
     CHRONOS_CP_PHASE("display", "devices_opened");
 
@@ -1719,6 +1828,10 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    if (g_comp.kbd >= 0) {
+        crep_keyboard_init();
+    }
+
     if (!wl_global_create(g_comp.wl_display, &wl_seat_interface, SEAT_VERSION, NULL, wl_seat_bind)) {
         printf("wl_global_create(wl_seat) failed\n");
         return 1;
@@ -1748,6 +1861,10 @@ int main(int argc, char* argv[]) {
 
     wl_event_loop_add_fd(g_comp.wl_loop, g_comp.mouse, WL_EVENT_READABLE, on_mouse_readable, NULL);
     g_comp.fb_source = wl_event_loop_add_fd(g_comp.wl_loop, g_comp.fb, 0, on_fb_writable, NULL);
+
+    if (g_comp.kbd >= 0) {
+        wl_event_loop_add_fd(g_comp.wl_loop, g_comp.kbd, WL_EVENT_READABLE, on_kbd_readable, NULL);
+    }
 
     CHRONOS_CP_PHASE("display", "wayland_ready");
 
@@ -1784,10 +1901,18 @@ int main(int argc, char* argv[]) {
 
     printf("chdir: %d\n", chdir("/bin"));
 
-#define TEST_CLIENT_BINARY "./classicube"
-    const char* argv1[] = {TEST_CLIENT_BINARY, "--singleplayer", NULL};
+#define TEST_CLIENT_BINARY "/bin/java"
+    const char* argv1[] = {
+        TEST_CLIENT_BINARY,
+        "@/home/vespera/minecraft/mc.args",
+        NULL
+    };
+
+    //#define TEST_CLIENT_BINARY "./classicube"
+    //    const char* argv1[] = {TEST_CLIENT_BINARY, "--singleplayer", NULL};
     const char* envp[] = {
         "PATH=/bin",
+        "HOME=/home/vespera",
         "WAYLAND_DISPLAY=" WAYLAND_SOCKET_PATH,
         NULL
     };

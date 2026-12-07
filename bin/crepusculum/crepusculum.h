@@ -140,6 +140,11 @@ typedef struct compositor_state {
     bool hw_cursor;
     bool cursor_hidden;
     uint8_t last_buttons;
+
+    int kbd;
+    crep_window_t* kbd_focus;
+    uint32_t kbd_focus_id;
+
     bool needs_present;
     bool flip_in_flight;
 
@@ -202,6 +207,8 @@ int window_alloc_shm(crep_window_t* w);
 void window_toggle_maximize(crep_window_t* w);
 
 void window_minimize(crep_window_t* w);
+
+void window_set_fullscreen(crep_window_t* w, bool fullscreen);
 
 void wayland_window_teardown(crep_window_t* w);
 
