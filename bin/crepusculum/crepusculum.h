@@ -33,21 +33,52 @@
 #define STR_MAX_PATH 256
 #define STR_MAX_SHM 64
 #define STR_MAX_TITLE 64
-#define STR_MAX_OWNER 32
+#define STR_MAX_OWNER 64
 
-#define MAX_WINDOWS 16
+#define MAX_WINDOWS 64
 
 typedef struct rect {
     uint32_t x, y, w, h;
 } rect_t;
 
+typedef enum {
+    CREP_LAYER_BACKGROUND = 0,
+    CREP_LAYER_BOTTOM     = 1,
+    CREP_LAYER_NORMAL     = 2,
+    CREP_LAYER_TOP        = 3,
+    CREP_LAYER_FULLSCREEN = 4,
+    CREP_LAYER_OVERLAY    = 5,
+} crep_layer_t;
+
+typedef struct crep_region_box {
+    bool has_region; /* false = entire surface */
+    bool empty;
+    int32_t x0, y0, x1, y1;
+} crep_region_box_t;
+
+typedef struct crep_layer_state {
+    uint32_t layer;                  /* ZWLR_LAYER_SHELL_V1_LAYER_* */
+    uint32_t anchor;                 /* ZWLR_LAYER_SURFACE_V1_ANCHOR_* bitmask */
+    int32_t  exclusive_zone;         /* >0 reserve, 0 avoid struts, -1 ignore struts */
+    uint32_t exclusive_edge;         /* v5 explicit edge, or 0 for auto */
+    int32_t  margin_top;
+    int32_t  margin_right;
+    int32_t  margin_bottom;
+    int32_t  margin_left;
+    uint32_t desired_w;
+    uint32_t desired_h;
+    uint32_t keyboard_interactivity; /* NONE=0, EXCLUSIVE=1, ON_DEMAND=2 */
+} crep_layer_state_t;
+
 typedef struct crep_window {
     uint32_t id;
+    bool in_use;
     bool active;
     bool dirty;
     bool fullscreen;
     bool maximized;
     bool minimized;
+    bool has_alpha; /* buffer format carries alpha channel (ARGB8888 / ABGR8888) */
 
     char owner[STR_MAX_OWNER];
     char title[STR_MAX_TITLE];
@@ -85,6 +116,7 @@ typedef struct crep_window {
     struct wl_resource* xdg_surface_res;
     struct wl_resource* xdg_toplevel_res;
     struct wl_resource* wl_buffer_res;   /* zuletzt attachter, noch nicht committeter Buffer */
+    bool wl_buffer_attached;             /* true wenn seit letztem commit wl_surface.attach aufgerufen wurde */
     struct wl_shm_buffer* held_shm_buf;  /* zero-copy referenzierter wl_shm_buffer */
     struct wl_resource* held_buffer_res; /* zugehoerige wl_buffer Resource (NULL falls zerstoert) */
     struct wl_listener held_buffer_destroy_listener;
@@ -93,6 +125,20 @@ typedef struct crep_window {
     bool wants_close; /* xdg_toplevel.close angefordert, wartet auf Client-Reaktion */
     bool has_buffer;  /* Client hat mindestens einen echten Buffer committed */
     uint32_t last_cfg_w, last_cfg_h; /* zuletzt vorgeschlagene Content-Groesse (0 = Client waehlt) */
+
+    /* Input region (double-buffered via wl_surface.set_input_region + commit) */
+    crep_region_box_t input_region;
+    crep_region_box_t pending_input_region;
+    bool pending_input_region_dirty;
+
+    /* zwlr_layer_shell_v1 state */
+    bool is_layer_surface;
+    struct wl_resource* layer_surface_res;
+    crep_layer_state_t layer_current;
+    crep_layer_state_t layer_pending;
+    bool layer_configured;
+    bool layer_has_pending_state;
+    uint32_t layer_last_cfg_w, layer_last_cfg_h;
 
     struct wl_list frame_pending;
     struct wl_list frame_committed;
@@ -213,11 +259,25 @@ void window_toggle_maximize(crep_window_t* w);
 
 void window_minimize(crep_window_t* w);
 
+void window_restore(crep_window_t* w);
+
 void window_set_fullscreen(crep_window_t* w, bool fullscreen);
+
+void window_reapply_maximized_bounds(void);
+
+void window_place_initial(crep_window_t* w);
 
 void wayland_window_teardown(crep_window_t* w);
 
 void window_set_focus(crep_window_t* w);
+
+void window_cycle_focus(void);
+
+crep_layer_t window_effective_layer(const crep_window_t* w);
+
+bool window_has_ssd(const crep_window_t* w);
+
+bool window_point_in_input_region(const crep_window_t* w, int32_t x, int32_t y);
 
 crep_window_t* alloc_window_slot(void);
 
@@ -231,10 +291,16 @@ resize_edge_t hit_test_resize_edge(const crep_window_t* w, int32_t mx, int32_t m
 
 void z_add(int slot);
 
+void z_remove(int slot);
+
+void z_reposition(int slot);
+
 int w_slot(const crep_window_t* w);
 
 void compositor_set_cursor_visible(bool visible);
 
 void compositor_warp_cursor(int32_t x, int32_t y);
+
+void compositor_emit_super_pressed(void);
 
 #endif //VESPERAOS_CREPUSCULUM_H

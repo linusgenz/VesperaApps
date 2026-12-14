@@ -22,6 +22,7 @@
 
 #include "crepusculum.h"
 #include "crepusculum_wayland.h"
+#include "crepusculum_layer_shell.h"
 #include "string.h"
 #include "wayland-client-protocol.h"
 #include "wayland-server-protocol-core.h"
@@ -94,12 +95,15 @@ static void wl_surface_iface_destroy(struct wl_client* client, struct wl_resourc
     wl_resource_destroy(resource);
 }
 
+static crep_region_box_t region_copy_from_resource(struct wl_resource* region_res);
+
 static void wl_surface_iface_attach(struct wl_client* client, struct wl_resource* resource,
                                      struct wl_resource* buffer, int32_t x, int32_t y) {
     (void)client; (void)x; (void)y;
     crep_window_t* w = wl_resource_get_user_data(resource);
     if (!w) return; /* Surface noch nicht in ein Fenster verwandelt */
     w->wl_buffer_res = buffer; /* wirkt erst beim naechsten commit, wie im Protokoll gefordert */
+    w->wl_buffer_attached = true;
 }
 
 static void wl_surface_iface_damage(struct wl_client* client, struct wl_resource* resource,
@@ -143,7 +147,11 @@ static void wl_surface_iface_set_opaque_region(struct wl_client* client, struct 
 
 static void wl_surface_iface_set_input_region(struct wl_client* client, struct wl_resource* resource,
                                                struct wl_resource* region) {
-    (void)client; (void)resource; (void)region;
+    (void)client;
+    crep_window_t* w = wl_resource_get_user_data(resource);
+    if (!w) return;
+    w->pending_input_region = region_copy_from_resource(region);
+    w->pending_input_region_dirty = true;
 }
 
 #define DMABUF_MAX_PLANES 4
@@ -247,6 +255,20 @@ static void wl_surface_iface_commit(struct wl_client* client, struct wl_resource
     wl_list_insert_list(w->frame_committed.prev, &w->frame_pending);
     wl_list_init(&w->frame_pending);
 
+    if (w->pending_input_region_dirty) {
+        w->input_region = w->pending_input_region;
+        w->pending_input_region_dirty = false;
+    }
+
+    const bool had_attach = w->wl_buffer_attached;
+    w->wl_buffer_attached = false;
+
+    if (w->is_layer_surface) {
+        if (!layer_shell_handle_commit(w, w->wl_buffer_res != NULL, had_attach && w->wl_buffer_res == NULL)) {
+            return;
+        }
+    }
+
     if (!w->configure_acked) return;
     if (!w->wl_buffer_res) return;
 
@@ -273,10 +295,13 @@ static void wl_surface_iface_commit(struct wl_client* client, struct wl_resource
     bool shm_zero_copy = false;
     if (shm_buf) {
         const uint32_t fmt = wl_shm_buffer_get_format(shm_buf);
+        w->has_alpha = (fmt == WL_SHM_FORMAT_ARGB8888);
         if ((fmt == WL_SHM_FORMAT_ARGB8888 || fmt == WL_SHM_FORMAT_XRGB8888) &&
             (stride % 4) == 0 && (stride / 4) >= bw) {
             shm_zero_copy = true;
         }
+    } else {
+        w->has_alpha = (dmabuf->format == DRM_FORMAT_ARGB8888 || dmabuf->format == DRM_FORMAT_ABGR8888);
     }
 
     const bool size_changed = ((uint32_t)bw != w->content_w || (uint32_t)bh != w->content_h);
@@ -284,7 +309,9 @@ static void wl_surface_iface_commit(struct wl_client* client, struct wl_resource
         dirty_expand_window(w);
         w->content_w = (uint32_t)bw;
         w->content_h = (uint32_t)bh;
-        if (w->fullscreen) {
+        if (!window_has_ssd(w)) {
+            w->content_x = 0;
+            w->content_y = 0;
             w->w = w->content_w;
             w->h = w->content_h;
         } else {
@@ -349,7 +376,23 @@ static void wl_surface_iface_commit(struct wl_client* client, struct wl_resource
     const bool first_commit = !w->has_buffer;
     w->has_buffer = true;
     w->dirty = true;
-    if (first_commit) {
+
+    if (w->is_layer_surface) {
+        if (!w->active) {
+            w->active = true;
+            z_add(w_slot(w));
+            g_comp.window_count++;
+            layer_shell_arrange();
+            layer_shell_update_keyboard_focus();
+            dirty_expand_window(w);
+        } else if (size_changed) {
+            layer_shell_arrange();
+            dirty_expand_window(w);
+        } else {
+            dirty_expand_content(w);
+        }
+    } else if (first_commit) {
+        window_place_initial(w);
         dirty_expand_window(w);
     } else {
         dirty_expand_content(w);
@@ -394,21 +437,13 @@ static const struct wl_surface_interface wl_surface_impl = {
 void wl_surface_resource_destroy(struct wl_resource* resource) {
     ptr_constraints_surface_destroyed(resource);
     crep_window_t* w = wl_resource_get_user_data(resource);
-    if (!w) return; /* Surface wurde nie zu einem Fenster (kein xdg_toplevel) */
+    if (!w) return; /* Surface wurde nie zu einem Fenster (kein xdg_toplevel / layer_surface) */
 
-    wayland_frame_callbacks_detach(w);
-
-    if (w->active) wayland_window_teardown(w);
     w->wl_surface_res = NULL;
+    if (w->in_use) wayland_window_teardown(w);
 }
 
 /* --- Wayland: wl_region --------------- */
-
-typedef struct crep_region_box {
-    bool has_region; /* false = entire surface */
-    bool empty;
-    int32_t x0, y0, x1, y1;
-} crep_region_box_t;
 
 static void wl_region_iface_destroy(struct wl_client* client, struct wl_resource* resource) {
     (void)client;
@@ -923,7 +958,7 @@ bool crep_pointer_protocols_init(struct wl_display* display) {
     return true;
 }
 
-#define MAX_POINTER_RES 16
+#define MAX_POINTER_RES 64
 
 static struct wl_resource* g_ptr_res[MAX_POINTER_RES];
 static int g_ptr_res_count = 0;
@@ -1202,7 +1237,7 @@ static void wl_pointer_resource_destroy(struct wl_resource* resource) {
 
 /* --- wl_keyboard & XKB v1 Keymap --------------------------------------------- */
 
-#define MAX_KEYBOARD_RES 16
+#define MAX_KEYBOARD_RES 64
 #define MAX_PRESSED_KEYS 32
 #define KBD_KEYMAP_SHM   "/crep_xkb_keymap"
 
@@ -1444,6 +1479,8 @@ void kbd_window_gone(const crep_window_t* w) {
     g_comp.kbd_focus_id = 0;
 }
 
+static bool g_super_alone = false;
+
 void seat_keyboard_key(uint32_t evdev_key, uint8_t action, uint32_t kbd_mods, uint64_t timestamp_ns) {
     /* Wayland wl_keyboard.key kennt nur RELEASED (0) und PRESSED (1);
      * Key-Repeat machen Clients selbst anhand von repeat_info. */
@@ -1451,6 +1488,25 @@ void seat_keyboard_key(uint32_t evdev_key, uint8_t action, uint32_t kbd_mods, ui
 
     const bool pressed = (action == KBD_ACTION_PRESS);
     kbd_track_pressed(evdev_key, pressed);
+
+    /* Global compositor hotkeys:
+     * - Alt+Tab: cycle normal toplevel focus
+     * - Solo Super tap (press + release without another key): emit SuperPressed */
+    if (evdev_key == 125 || evdev_key == 126) {
+        if (pressed) {
+            g_super_alone = true;
+        } else if (g_super_alone) {
+            g_super_alone = false;
+            compositor_emit_super_pressed();
+        }
+    } else if (pressed) {
+        g_super_alone = false;
+    }
+
+    if (pressed && evdev_key == 15 /* KEY_TAB */ && (kbd_mods & KBD_MOD_ALT)) {
+        window_cycle_focus();
+        return;
+    }
 
     const uint32_t new_depressed = kbd_mods_to_xkb_depressed(kbd_mods);
     uint32_t new_locked = g_mods_locked;

@@ -1,6 +1,7 @@
 #include <crepusculum_protocol.h>
 #include <math.h>
 #include <realm.h>
+#include <spawn.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -20,12 +21,15 @@
 #include <wayland-server.h>
 #include <wayland-server-protocol.h>
 #include <wayland-protocols/xdg-shell-server-protocol.h>
+#include <wayland-protocols/wlr-layer-shell-unstable-v1-server-protocol.h>
 
 #include <unit.h>
 
 #include "crepusculum.h"
 #include "crepusculum_xdg_shell.h"
 #include "crepusculum_wayland.h"
+#include "crepusculum_layer_shell.h"
+#include "crepusculum_foreign_toplevel.h"
 
 #include "lauxlib.h"
 #include "lua.h"
@@ -135,6 +139,55 @@ static uint32_t color_blend(uint32_t fg, uint32_t bg, uint8_t alpha) {
     return color_make(255, r, g, b);
 }
 
+/* Premultiplied ARGB8888 src-over blend (Wayland buffer convention). */
+static inline uint32_t color_blend_premul(uint32_t fg, uint32_t bg) {
+    const uint32_t a = fg >> 24;
+    if (a == 255u) return fg;
+    if (a == 0u) return bg;
+    const uint32_t inv_a = 255u - a;
+    uint32_t r = ((fg >> 16) & 0xFFu) + ((((bg >> 16) & 0xFFu) * inv_a + 127u) / 255u);
+    uint32_t g = ((fg >> 8)  & 0xFFu) + ((((bg >> 8)  & 0xFFu) * inv_a + 127u) / 255u);
+    uint32_t b = ( fg        & 0xFFu) + ((( bg        & 0xFFu) * inv_a + 127u) / 255u);
+    if (r > 255u) r = 255u;
+    if (g > 255u) g = 255u;
+    if (b > 255u) b = 255u;
+    return 0xFF000000u | (r << 16) | (g << 8) | b;
+}
+
+static inline bool window_is_transparent(const crep_window_t* w) {
+    return w && w->is_layer_surface && w->has_alpha;
+}
+
+bool window_has_ssd(const crep_window_t* w) {
+    return w && !w->fullscreen && !w->is_layer_surface;
+}
+
+crep_layer_t window_effective_layer(const crep_window_t* w) {
+    if (!w) return CREP_LAYER_NORMAL;
+    if (w->is_layer_surface) {
+        switch (w->layer_current.layer) {
+            case ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND: return CREP_LAYER_BACKGROUND;
+            case ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM:     return CREP_LAYER_BOTTOM;
+            case ZWLR_LAYER_SHELL_V1_LAYER_TOP:        return CREP_LAYER_TOP;
+            case ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY:    return CREP_LAYER_OVERLAY;
+            default:                                   return CREP_LAYER_TOP;
+        }
+    }
+    if (w->fullscreen) return CREP_LAYER_FULLSCREEN;
+    if (w->flags & VBUS_DISP_FLAG_TOPMOST) return CREP_LAYER_TOP;
+    return CREP_LAYER_NORMAL;
+}
+
+bool window_point_in_input_region(const crep_window_t* w, int32_t x, int32_t y) {
+    if (!w) return false;
+    if (!w->input_region.has_region) return true;
+    if (w->input_region.empty) return false;
+    const int32_t lx = x - (int32_t)(w->x + w->content_x);
+    const int32_t ly = y - (int32_t)(w->y + w->content_y);
+    return lx >= w->input_region.x0 && lx < w->input_region.x1 &&
+           ly >= w->input_region.y0 && ly < w->input_region.y1;
+}
+
 static uint32_t color_lighten(uint32_t c, uint8_t amount) {
     uint8_t r = color_get_r(c);
     uint8_t g = color_get_g(c);
@@ -239,7 +292,13 @@ static crep_window_t* find_window_by_owner(uint32_t owner) {
 
 crep_window_t* alloc_window_slot(void) {
     for (int i = 0; i < MAX_WINDOWS; i++) {
-        if (!g_comp.windows[i].active) return &g_comp.windows[i];
+        if (!g_comp.windows[i].in_use) {
+            memset(&g_comp.windows[i], 0, sizeof(g_comp.windows[i]));
+            g_comp.windows[i].in_use = true;
+            g_comp.windows[i].sync_shm = -1;
+            g_comp.windows[i].fb_shm = -1;
+            return &g_comp.windows[i];
+        }
     }
     return NULL;
 }
@@ -250,10 +309,29 @@ inline int w_slot(const crep_window_t* w) {
 }
 
 void z_add(int slot) {
-    if (g_comp.z_count < MAX_WINDOWS) g_comp.z_order[g_comp.z_count++] = slot;
+    if (slot < 0 || slot >= MAX_WINDOWS || g_comp.z_count >= MAX_WINDOWS) return;
+    for (int i = 0; i < g_comp.z_count; i++) {
+        if (g_comp.z_order[i] == slot) return;
+    }
+
+    const crep_layer_t layer = window_effective_layer(&g_comp.windows[slot]);
+    int insert_pos = g_comp.z_count;
+    for (int i = 0; i < g_comp.z_count; i++) {
+        if (window_effective_layer(&g_comp.windows[g_comp.z_order[i]]) > layer) {
+            insert_pos = i;
+            break;
+        }
+    }
+
+    if (insert_pos < g_comp.z_count) {
+        memmove(&g_comp.z_order[insert_pos + 1], &g_comp.z_order[insert_pos],
+                (size_t)(g_comp.z_count - insert_pos) * sizeof(int));
+    }
+    g_comp.z_order[insert_pos] = slot;
+    g_comp.z_count++;
 }
 
-static void z_remove(int slot) {
+void z_remove(int slot) {
     for (int i = 0; i < g_comp.z_count; i++) {
         if (g_comp.z_order[i] == slot) {
             memmove(&g_comp.z_order[i], &g_comp.z_order[i + 1], (size_t)(g_comp.z_count - i - 1) * sizeof(int));
@@ -263,8 +341,14 @@ static void z_remove(int slot) {
     }
 }
 
+void z_reposition(int slot) {
+    z_remove(slot);
+    z_add(slot);
+}
+
 static void z_raise(int slot) {
     crep_window_t* w = &g_comp.windows[slot];
+    if (w->is_layer_surface) return;
     if (g_comp.desktop_spawned && w->owner_realm_id == g_comp.desktop_realm_id) return;
 
     int pos = -1;
@@ -276,16 +360,11 @@ static void z_raise(int slot) {
     }
     if (pos < 0) return;
 
-    int top = g_comp.z_count - 1;
-    if (!w->fullscreen) {
-        if (!w->fullscreen) {
-            while (top > pos) {
-                if (g_comp.windows[g_comp.z_order[top]].flags & VBUS_DISP_FLAG_TOPMOST)
-                    top--;
-                else
-                    break;
-            }
-        }
+    const crep_layer_t my_layer = window_effective_layer(w);
+    int top = pos;
+    while (top + 1 < g_comp.z_count &&
+           window_effective_layer(&g_comp.windows[g_comp.z_order[top + 1]]) <= my_layer) {
+        top++;
     }
 
     if (pos != top) {
@@ -488,7 +567,44 @@ static void window_apply_maximize(crep_window_t* w) {
     window_notify_configure(w);
 }
 
+void window_reapply_maximized_bounds(void) {
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        crep_window_t* w = &g_comp.windows[i];
+        if (!w->active || w->is_layer_surface || w->fullscreen || !w->maximized) continue;
+        dirty_expand_window(w);
+        window_apply_maximize(w);
+        dirty_expand_window(w);
+        g_comp.needs_present = true;
+    }
+}
+
+void window_place_initial(crep_window_t* w) {
+    if (!w || w->is_layer_surface || w->fullscreen || w->maximized) return;
+
+    uint32_t wa_x, wa_y, wa_w, wa_h;
+    crep_get_work_area(&wa_x, &wa_y, &wa_w, &wa_h);
+
+    /* Center inside the usable work area with a subtle cascade offset so
+     * multiple newly opened windows don't stack directly on top of each other. */
+    static uint32_t cascade_idx = 0;
+    const int32_t step = (int32_t)((cascade_idx++ % 5u) * 28u) - 28;
+
+    int32_t cx = (int32_t)wa_x + ((int32_t)wa_w - (int32_t)w->w) / 2 + step;
+    int32_t cy = (int32_t)wa_y + ((int32_t)wa_h - (int32_t)w->h) / 2 + step;
+
+    const int32_t max_x = (int32_t)(wa_x + wa_w) - (int32_t)w->w;
+    const int32_t max_y = (int32_t)(wa_y + wa_h) - (int32_t)w->h;
+    if (cx > max_x) cx = max_x;
+    if (cy > max_y) cy = max_y;
+    if (cx < (int32_t)wa_x) cx = (int32_t)wa_x;
+    if (cy < (int32_t)wa_y) cy = (int32_t)wa_y;
+
+    w->x = (uint32_t)cx;
+    w->y = (uint32_t)cy;
+}
+
 void window_toggle_maximize(crep_window_t* w) {
+    if (!w || w->is_layer_surface) return;
     if (g_comp.drag_window == w) g_comp.drag_window = NULL;
 
     if (!w->maximized) {
@@ -516,11 +632,12 @@ void window_toggle_maximize(crep_window_t* w) {
         if (!w->is_wayland) window_resize_shm(w);
         window_notify_configure(w);
     }
+    foreign_toplevel_notify_state(w);
     g_comp.needs_present = true;
 }
 
 void window_minimize(crep_window_t* w) {
-    if (w->minimized) return;
+    if (!w || w->is_layer_surface || w->minimized) return;
 
     if (g_comp.resize_window == w) g_comp.resize_window = NULL;
     if (g_comp.drag_window == w) g_comp.drag_window = NULL;
@@ -548,6 +665,8 @@ void window_minimize(crep_window_t* w) {
         window_focus_next();
     }
 
+    foreign_toplevel_notify_state(w);
+
     if (g_comp.desktop_spawned && w->owner_realm_id != g_comp.desktop_realm_id) {
         const vbus_display_window_id_t notif = {.window_id = w->id, ._pad = 0};
         vbus_signal_to(
@@ -558,7 +677,7 @@ void window_minimize(crep_window_t* w) {
 
 void window_set_fullscreen(crep_window_t* w, bool fullscreen) {
     printf("window_set_fullscreen called\n");
-    if (!w || w->fullscreen == fullscreen) return;
+    if (!w || w->is_layer_surface || w->fullscreen == fullscreen) return;
     if (g_comp.drag_window == w) g_comp.drag_window = NULL;
     if (g_comp.resize_window == w) g_comp.resize_window = NULL;
 
@@ -582,12 +701,14 @@ void window_set_fullscreen(crep_window_t* w, bool fullscreen) {
         w->content_y = 0;
         w->content_w = g_comp.info.width;
         w->content_h = g_comp.info.height;
-        if (w->active) z_raise(w_slot(w));
+        if (w->active) z_reposition(w_slot(w));
     } else {
         w->fullscreen = false;
+        if (w->active) z_reposition(w_slot(w));
         if (w->maximized) {
             window_apply_maximize(w);
             dirty_expand_window(w);
+            foreign_toplevel_notify_state(w);
             g_comp.needs_present = true;
             return;
         }
@@ -603,14 +724,18 @@ void window_set_fullscreen(crep_window_t* w, bool fullscreen) {
 
     if (!w->is_wayland) window_resize_shm(w);
     window_notify_configure(w);
+    foreign_toplevel_notify_state(w);
     dirty_expand_window(w);
     g_comp.needs_present = true;
 }
 
-static void window_restore(crep_window_t* w) {
+void window_restore(crep_window_t* w) {
+    if (!w || w->is_layer_surface || !w->minimized) return;
     w->minimized = false;
     dirty_expand_window(w);
     g_comp.needs_present = true;
+
+    foreign_toplevel_notify_state(w);
 
     if (g_comp.desktop_spawned && w->owner_realm_id != g_comp.desktop_realm_id) {
         const vbus_display_window_id_t notif = {.window_id = w->id, ._pad = 0};
@@ -633,7 +758,7 @@ static void window_toggle_minimize(crep_window_t* w) {
 
 /* --- Focus Management ----------------------------------------------------- */
 void window_set_focus(crep_window_t* w) {
-    if (!w || !w->active) return;
+    if (!w || !w->active || w->is_layer_surface) return;
     if (g_comp.desktop_spawned && w->owner_realm_id == g_comp.desktop_realm_id) return;
 
     crep_window_t* prev = g_comp.focused_window;
@@ -642,6 +767,7 @@ void window_set_focus(crep_window_t* w) {
     if (w == prev) {
         dirty_expand_window(w);
         g_comp.needs_present = true;
+        if (!layer_shell_find_exclusive_kbd_surface()) kbd_set_focus(w);
         return;
     }
 
@@ -668,6 +794,9 @@ void window_set_focus(crep_window_t* w) {
         wayland_send_configure_state(w);
     }
 
+    if (prev) foreign_toplevel_notify_state(prev);
+    foreign_toplevel_notify_state(w);
+
     if (g_comp.desktop_spawned) {
         const vbus_display_window_focused_t focus_notif = {.window_id = w->id, .prev_window_id = prev ? prev->id : 0};
         vbus_signal_to(
@@ -680,7 +809,9 @@ void window_set_focus(crep_window_t* w) {
         );
     }
     g_comp.needs_present = true;
-    kbd_set_focus(w);
+    if (!layer_shell_find_exclusive_kbd_surface()) {
+        kbd_set_focus(w);
+    }
     wayland_pointer_constraints_update();
 }
 
@@ -688,14 +819,14 @@ static void window_focus_next(void) {
     if (g_comp.z_count < 0 || g_comp.z_count > MAX_WINDOWS) return;
     for (int zi = g_comp.z_count - 1; zi >= 0; zi--) {
         crep_window_t* w = &g_comp.windows[g_comp.z_order[zi]];
-        if (!w->active || !window_has_pixels(w) || w->minimized) continue;
+        if (!w->active || !window_has_pixels(w) || w->minimized || w->is_layer_surface) continue;
         if (g_comp.desktop_spawned && w->owner_realm_id == g_comp.desktop_realm_id) continue;
         window_set_focus(w);
         return;
     }
 
     g_comp.focused_window = NULL;
-    kbd_clear_focus();
+    if (!layer_shell_find_exclusive_kbd_surface()) kbd_clear_focus();
     if (g_comp.desktop_spawned) {
         const vbus_display_window_focused_t notif = {.window_id = 0, .prev_window_id = 0};
         vbus_signal_to(
@@ -704,13 +835,40 @@ static void window_focus_next(void) {
     }
 }
 
+void window_cycle_focus(void) {
+    /* Find lowest normal window below the current focused window in z_order,
+     * effectively cycling through all visible toplevels on repeated Alt+Tab. */
+    crep_window_t* candidate = NULL;
+    for (int zi = 0; zi < g_comp.z_count; zi++) {
+        crep_window_t* w = &g_comp.windows[g_comp.z_order[zi]];
+        if (!w->active || w->is_layer_surface || w->minimized) continue;
+        if (w == g_comp.focused_window) continue;
+        candidate = w;
+        break;
+    }
+    if (candidate) {
+        window_set_focus(candidate);
+    }
+}
+
+void compositor_emit_super_pressed(void) {
+    vbus_signal(VBUS_IFACE_DISPLAY, "SuperPressed", realm_id, NULL, 0);
+}
+
 /* --- Wayland: Fenster schliessen (gemeinsamer Teardown-Pfad) --------------- */
 /* Analog zu handle_destroy_window() weiter unten, aber ohne vbus-Notifications
  * an den Owner selbst (der Owner IST der Wayland-Client und wird stattdessen
  * ueber xdg_toplevel.close bzw. resource_destroy informiert/beendet). */
 
 void wayland_window_teardown(crep_window_t* w) {
-    dirty_expand_window(w);
+    if (!w || !w->in_use) return;
+    const bool was_active = w->active;
+    const bool was_layer = w->is_layer_surface;
+
+    if (was_active) dirty_expand_window(w);
+    if (!was_layer) foreign_toplevel_notify_closed(w);
+
+    wayland_frame_callbacks_detach(w);
     wayland_window_release_held_buffer(w, false);
     window_free_shm(w);
     ptr_window_gone(w); /* kein leave: die Surface stirbt ohnehin mit */
@@ -730,12 +888,28 @@ void wayland_window_teardown(crep_window_t* w) {
     const bool was_focused = (g_comp.focused_window == w);
     if (was_focused) g_comp.focused_window = NULL;
 
+    /* Detach remaining Wayland resources from this slot before releasing it. */
+    if (w->wl_surface_res) wl_resource_set_user_data(w->wl_surface_res, NULL);
+    if (w->xdg_surface_res) wl_resource_set_user_data(w->xdg_surface_res, NULL);
+    if (w->xdg_toplevel_res) wl_resource_set_user_data(w->xdg_toplevel_res, NULL);
+    if (w->layer_surface_res) wl_resource_set_user_data(w->layer_surface_res, NULL);
+    w->wl_surface_res = NULL;
+    w->xdg_surface_res = NULL;
+    w->xdg_toplevel_res = NULL;
+    w->layer_surface_res = NULL;
+
     z_remove(w_slot(w));
+    if (was_active && g_comp.window_count > 0) g_comp.window_count--;
     w->active = false;
-    g_comp.window_count--;
+    w->in_use = false;
     g_comp.needs_present = true;
 
-    if (was_focused) window_focus_next();
+    if (was_layer) {
+        layer_shell_arrange();
+        layer_shell_update_keyboard_focus();
+    } else if (was_focused) {
+        window_focus_next();
+    }
 }
 
 
@@ -867,13 +1041,25 @@ static void backbuf_blit_window(const crep_window_t* w) {
     if (dst_x1 > (int32_t)sw) dst_x1 = (int32_t)sw;
     if (dst_y1 > (int32_t)sh) dst_y1 = (int32_t)sh;
     if (dst_x0 < dst_x1 && dst_y0 < dst_y1) {
-        const uint32_t copy_bytes = (uint32_t)(dst_x1 - dst_x0) * (uint32_t)sizeof(uint32_t);
+        const uint32_t copy_w = (uint32_t)(dst_x1 - dst_x0);
+        const uint32_t copy_bytes = copy_w * (uint32_t)sizeof(uint32_t);
         const uint32_t src_col = (uint32_t)dst_x0 - content_x0;
-        for (uint32_t row = (uint32_t)dst_y0; row < (uint32_t)dst_y1; row++) {
-            const uint32_t src_row = row - content_y0;
-            const uint32_t* src = &src_pixels[src_row * buf_stride + src_col];
-            uint32_t* dst = &g_comp.backbuf[row * sw + (uint32_t)dst_x0];
-            memcpy(dst, src, copy_bytes);
+        if (window_is_transparent(w)) {
+            for (uint32_t row = (uint32_t)dst_y0; row < (uint32_t)dst_y1; row++) {
+                const uint32_t src_row = row - content_y0;
+                const uint32_t* restrict src = &src_pixels[src_row * buf_stride + src_col];
+                uint32_t* restrict dst = &g_comp.backbuf[row * sw + (uint32_t)dst_x0];
+                for (uint32_t col = 0; col < copy_w; col++) {
+                    dst[col] = color_blend_premul(src[col], dst[col]);
+                }
+            }
+        } else {
+            for (uint32_t row = (uint32_t)dst_y0; row < (uint32_t)dst_y1; row++) {
+                const uint32_t src_row = row - content_y0;
+                const uint32_t* src = &src_pixels[src_row * buf_stride + src_col];
+                uint32_t* dst = &g_comp.backbuf[row * sw + (uint32_t)dst_x0];
+                memcpy(dst, src, copy_bytes);
+            }
         }
     }
 
@@ -1207,7 +1393,7 @@ static void composite_frame(void) {
         }
     }
 
-    if (top) {
+    if (top && !window_is_transparent(top)) {
         uint32_t top_bw = 0, top_bh = 0, top_stride = 0;
         if (top->held_shm_buf) wl_shm_buffer_begin_access(top->held_shm_buf);
         const uint32_t* top_pixels = window_get_pixels(top, &top_bw, &top_bh, &top_stride);
@@ -1310,12 +1496,12 @@ static void composite_frame(void) {
         if (top->held_shm_buf) wl_shm_buffer_end_access(top->held_shm_buf);
     }
 
-    /* Skip background fill if any visible window's bounding box completely
-     * covers the dirty rect. */
+    /* Skip background fill if any visible opaque window's bounding box
+     * completely covers the dirty rect. */
     bool dirty_covered = false;
     for (int zi = g_comp.z_count - 1; zi >= 0; zi--) {
         const crep_window_t* w = &g_comp.windows[g_comp.z_order[zi]];
-        if (!w->active || !window_has_pixels(w) || w->minimized) continue;
+        if (!w->active || !window_has_pixels(w) || w->minimized || window_is_transparent(w)) continue;
         if (w->x <= dr_x && w->y <= dr_y &&
             w->x + w->w >= dr_x + dr_w && w->y + w->h >= dr_y + dr_h) {
             dirty_covered = true;
@@ -1344,7 +1530,7 @@ static void composite_frame(void) {
             continue;
 
         backbuf_blit_window(w);
-        if (!w->fullscreen) {
+        if (window_has_ssd(w)) {
             const uint32_t cx0 = w->x + w->content_x;
             const uint32_t cy0 = w->y + w->content_y;
             const uint32_t cx1 = cx0 + w->content_w;
@@ -1379,19 +1565,22 @@ crep_window_t* find_window_at(int32_t x, int32_t y) {
     for (int zi = g_comp.z_count - 1; zi >= 0; zi--) {
         crep_window_t* w = &g_comp.windows[g_comp.z_order[zi]];
         if (!w->active || !window_has_pixels(w) || w->minimized) continue;
-        if (x >= (int32_t)w->x && x < (int32_t)(w->x + w->w) && y >= (int32_t)w->y && y < (int32_t)(w->y + w->h))
+        if (x >= (int32_t)w->x && x < (int32_t)(w->x + w->w) &&
+            y >= (int32_t)w->y && y < (int32_t)(w->y + w->h)) {
+            if (!window_point_in_input_region(w, x, y)) continue;
             return w;
+        }
     }
     return NULL;
 }
 
 static bool is_titlebar_hit(const crep_window_t* w, int32_t x, int32_t y) {
-    return !w->fullscreen && x >= (int32_t)w->x && x < (int32_t)(w->x + w->w) && y >= (int32_t)w->y &&
+    return window_has_ssd(w) && x >= (int32_t)w->x && x < (int32_t)(w->x + w->w) && y >= (int32_t)w->y &&
         y < (int32_t)(w->y + w->content_y);
 }
 
 resize_edge_t hit_test_resize_edge(const crep_window_t* w, int32_t mx, int32_t my) {
-    if (w->fullscreen || w->maximized) return RESIZE_NONE;
+    if (!window_has_ssd(w) || w->maximized) return RESIZE_NONE;
 
     const int32_t wx = (int32_t)w->x;
     const int32_t wy = (int32_t)w->y;
@@ -1513,7 +1702,7 @@ static void handle_mouse_move(
 
     for (int wi = g_comp.z_count - 1; wi >= 0; wi--) {
         crep_window_t* w = &g_comp.windows[g_comp.z_order[wi]];
-        if (!w->active || !window_has_pixels(w) || w->fullscreen || w->minimized) continue;
+        if (!w->active || !window_has_pixels(w) || !window_has_ssd(w) || w->minimized) continue;
         if (!is_titlebar_hit(w, g_comp.mx, g_comp.my)) continue;
 
         int btn = hit_test_titlebar_buttons(w, g_comp.mx, g_comp.my);
@@ -1534,10 +1723,21 @@ static void handle_mouse_move(
         crep_window_t* w = g_comp.drag_window;
         const int32_t nx = g_comp.mx - g_comp.drag_grab_x;
         const int32_t ny = g_comp.my - g_comp.drag_grab_y;
+        const int32_t min_x = (int32_t)g_comp.struts.left;
+        const int32_t min_y = (int32_t)g_comp.struts.top;
+        const int32_t max_x = (int32_t)g_comp.info.width - (int32_t)g_comp.struts.right - (int32_t)w->w;
+        const int32_t max_y = (int32_t)g_comp.info.height - (int32_t)w->h;
+
+        int32_t clamped_x = nx;
+        int32_t clamped_y = ny;
+        if (clamped_x > max_x) clamped_x = max_x;
+        if (clamped_y > max_y) clamped_y = max_y;
+        if (clamped_x < min_x) clamped_x = min_x;
+        if (clamped_y < min_y) clamped_y = min_y;
 
         dirty_expand_window(w); /* old position */
-        w->x = nx < 0 ? 0 : ((uint32_t)nx + w->w > g_comp.info.width ? g_comp.info.width - w->w : (uint32_t)nx);
-        w->y = ny < 0 ? 0 : ((uint32_t)ny + w->h > g_comp.info.height ? g_comp.info.height - w->h : (uint32_t)ny);
+        w->x = (uint32_t)clamped_x;
+        w->y = (uint32_t)clamped_y;
         dirty_expand_window(w); /* new position */
         g_comp.needs_present = true;
         return;
@@ -1606,7 +1806,16 @@ static bool process_mouse_events(const mice_event* events, size_t count) {
             !wayland_pointer_is_constrained()) {
             crep_window_t* w = find_window_at(g_comp.mx, g_comp.my);
             if (w) {
-                if (!g_comp.desktop_spawned || w->owner_realm_id != g_comp.desktop_realm_id) window_set_focus(w);
+                if (w->is_layer_surface) {
+                    if (w->layer_current.keyboard_interactivity ==
+                            ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND &&
+                        !layer_shell_find_exclusive_kbd_surface()) {
+                        kbd_set_focus(w);
+                    }
+                } else {
+                    if (!g_comp.desktop_spawned || w->owner_realm_id != g_comp.desktop_realm_id)
+                        window_set_focus(w);
+                }
 
                 resize_edge_t edge = hit_test_resize_edge(w, g_comp.mx, g_comp.my);
                 if (edge != RESIZE_NONE) {
@@ -1961,6 +2170,16 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    if (!crep_layer_shell_init(g_comp.wl_display)) {
+        printf("crep_layer_shell_init() failed\n");
+        return 1;
+    }
+
+    if (!crep_foreign_toplevel_init(g_comp.wl_display)) {
+        printf("crep_foreign_toplevel_init() failed\n");
+        return 1;
+    }
+
     g_comp.wl_loop = wl_display_get_event_loop(g_comp.wl_display);
     g_comp.wl_fd = wl_event_loop_get_fd(g_comp.wl_loop);
 
@@ -1987,67 +2206,55 @@ int main(int argc, char* argv[]) {
 
     const char* desktop_envp[] = {
         "PATH=/bin",
+        "HOME=/home/vespera",
         "TERM=tty0",
+        "WAYLAND_DISPLAY=" WAYLAND_SOCKET_PATH,
         NULL
     };
 
     const int app_log =
         open("/var/log/desktop.log",
-             O_WRONLY | O_CREAT | O_TRUNC);
+             O_WRONLY | O_CREAT | O_TRUNC,
+             0644);
 
     CHRONOS_CP_PHASE("display", "desktop_log_ready");
 
-    spawn_config_t cfg = {
-        .stdin_handle  = 0,
-        .stdout_handle = app_log,
-        .stderr_handle = app_log,
-        .bg_realm      = 1
-    };
-
     printf("chdir: %d\n", chdir("/bin"));
-/*
-#define TEST_CLIENT_BINARY "/bin/java"
-    const char* argv1[] = {
-        TEST_CLIENT_BINARY,
-        "@/home/vespera/minecraft/mc.args",
-        NULL
-    };*/
 
-    //#define TEST_CLIENT_BINARY "./classicube"
-    //    const char* argv1[] = {TEST_CLIENT_BINARY, "--singleplayer", NULL};
-#define TEST_CLIENT_BINARY "./hello-vespera"
-    const char* argv1[] = {TEST_CLIENT_BINARY, NULL};
-    const char* envp[] = {
-        "PATH=/bin",
-        "HOME=/home/vespera",
-        "WAYLAND_DISPLAY=" WAYLAND_SOCKET_PATH,
-        NULL
-    };
-
-    const int64_t rid = spawn_realm(TEST_CLIENT_BINARY, (char**)argv1, (char**)envp, NULL);
-    if (rid <= 0) {
-        printf("[server] spawn_realm() fehlgeschlagen für Test-Client\n");
-    } else {
-        printf("[server] Test-Client gespawnt (realm_id=%lld)\n", (long long)rid);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    if (app_log >= 0) {
+        posix_spawn_file_actions_adddup2(&fa, app_log, STDOUT_FILENO);
+        posix_spawn_file_actions_adddup2(&fa, app_log, STDERR_FILENO);
+        posix_spawn_file_actions_addclose(&fa, app_log);
     }
 
-    /*  const int64_t rid =
-          spawn_realm(
-              g_comp.display_cfg.compositor_desktop_binary,
-              (char**)desktop_argv,
-              (char**)desktop_envp,
-              &cfg);
+    pid_t desktop_pid = -1;
+    const int spawn_err = posix_spawn(
+        &desktop_pid,
+        g_comp.display_cfg.compositor_desktop_binary,
+        app_log >= 0 ? &fa : NULL,
+        NULL,
+        (char* const*)desktop_argv,
+        (char* const*)desktop_envp
+    );
 
-      if (rid > 0) {
-          g_comp.desktop_realm_id = (RealmID)rid;
-          g_comp.desktop_spawned = true;
+    posix_spawn_file_actions_destroy(&fa);
+    if (app_log >= 0) close(app_log);
 
-          CHRONOS_CP_PHASE("display", "desktop_spawned");
-      } else {
-          printf("Spawning desktop failed\n");
+    if (spawn_err == 0 && desktop_pid > 0) {
+        g_comp.desktop_realm_id = (RealmID)desktop_pid;
+        g_comp.desktop_spawned = true;
+        printf("[crep] Desktop '%s' gespawnt (pid=%ld)\n",
+               g_comp.display_cfg.compositor_desktop_binary, (long)desktop_pid);
 
-          CHRONOS_CP_PHASE("display", "desktop_spawn_failed");
-      }*/
+        CHRONOS_CP_PHASE("display", "desktop_spawned");
+    } else {
+        printf("[crep] Spawning desktop '%s' failed (err=%d)\n",
+               g_comp.display_cfg.compositor_desktop_binary, spawn_err);
+
+        CHRONOS_CP_PHASE("display", "desktop_spawn_failed");
+    }
 
     //ves_mutex_init(&g_mouse_ring.mtx);
 

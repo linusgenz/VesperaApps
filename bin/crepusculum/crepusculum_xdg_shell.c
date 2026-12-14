@@ -22,6 +22,7 @@
 
 
 #include "crepusculum.h"
+#include "crepusculum_foreign_toplevel.h"
 #include "string.h"
 #include "wayland-server-core.h"
 #include "stdio.h"
@@ -51,6 +52,7 @@ static void xdg_toplevel_iface_set_title(struct wl_client* client, struct wl_res
     crep_window_t* w = wl_resource_get_user_data(resource);
     if (!w) return;
     strlcpy(w->title, title, STR_MAX_TITLE);
+    foreign_toplevel_notify_title(w);
     dirty_expand_window(w); /* Titelleiste zeigt den Titel -- neu zeichnen */
     g_comp.needs_present = true;
 }
@@ -60,6 +62,7 @@ static void xdg_toplevel_iface_set_app_id(struct wl_client* client, struct wl_re
     crep_window_t* w = wl_resource_get_user_data(resource);
     if (!w) return;
     strlcpy(w->owner, app_id, STR_MAX_OWNER);
+    foreign_toplevel_notify_app_id(w);
 }
 
 static void xdg_toplevel_iface_set_parent(struct wl_client* client, struct wl_resource* resource,
@@ -185,7 +188,7 @@ static void xdg_toplevel_resource_destroy(struct wl_resource* resource) {
     w->xdg_toplevel_res = NULL;
     /* Toplevel weg (Client-seitig destroyed) -- Fenster schliessen, sofern
      * die wl_surface nicht schon vorher weg war (dann waere w bereits tot). */
-    if (w->active) wayland_window_teardown(w);
+    if (w->in_use) wayland_window_teardown(w);
 }
 
 /* --- Wayland: xdg_surface ---------------------------------------------------
@@ -258,6 +261,7 @@ static void xdg_surface_iface_ack_configure(struct wl_client* client, struct wl_
         w->active = true;
         g_comp.window_count++;
         window_set_focus(w);
+        foreign_toplevel_notify_created(w);
     }
 }
 
@@ -288,6 +292,11 @@ static void xdg_wm_base_iface_create_positioner(struct wl_client* client, struct
 
 static void xdg_wm_base_iface_get_xdg_surface(struct wl_client* client, struct wl_resource* resource,
                                                uint32_t id, struct wl_resource* surface) {
+    if (wl_resource_get_user_data(surface) != NULL) {
+        wl_resource_post_error(resource, XDG_WM_BASE_ERROR_ROLE, "wl_surface already has a role");
+        return;
+    }
+
     /* Hier entsteht der crep_window_t-Slot: eine wl_surface allein reicht
      * im vbus-Modell nicht (dort kommt der Slot erst mit CREATE_WINDOW),
      * bei xdg-shell ist get_xdg_surface der fruehestmoegliche Zeitpunkt,
@@ -298,7 +307,6 @@ static void xdg_wm_base_iface_get_xdg_surface(struct wl_client* client, struct w
         return;
     }
 
-    memset(w, 0, sizeof(*w));
     w->id = g_comp.next_window_id++;
     w->is_wayland = true;
     w->owner_realm_id = 0;
@@ -310,6 +318,7 @@ static void xdg_wm_base_iface_get_xdg_surface(struct wl_client* client, struct w
         client, &xdg_surface_interface, wl_resource_get_version(resource), id
     );
     if (!xdg_surface_res) {
+        w->in_use = false;
         wl_client_post_no_memory(client);
         return;
     }
@@ -339,7 +348,9 @@ static void xdg_wm_base_iface_get_xdg_surface(struct wl_client* client, struct w
     snprintf(w->fb_shm_name, STR_MAX_SHM, "/crep_wl_fb_%u", w->id);
     if (window_alloc_shm(w) < 0) {
         wl_resource_post_no_memory(resource);
-        memset(w, 0, sizeof(*w));
+        wl_resource_set_user_data(surface, NULL);
+        wl_resource_set_user_data(xdg_surface_res, NULL);
+        w->in_use = false;
         return;
     }
 
