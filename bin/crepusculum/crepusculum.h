@@ -62,6 +62,7 @@ typedef struct crep_window {
     crep_sync_t* sync;
     uint32_t* pixels;
     uint32_t mapped_fb_size;
+    uint32_t pixels_w, pixels_h; /* actual allocated dimensions of w->pixels */
 
     uint32_t x, y, w, h;
     uint32_t content_x, content_y;
@@ -84,6 +85,9 @@ typedef struct crep_window {
     struct wl_resource* xdg_surface_res;
     struct wl_resource* xdg_toplevel_res;
     struct wl_resource* wl_buffer_res;   /* zuletzt attachter, noch nicht committeter Buffer */
+    struct wl_shm_buffer* held_shm_buf;  /* zero-copy referenzierter wl_shm_buffer */
+    struct wl_resource* held_buffer_res; /* zugehoerige wl_buffer Resource (NULL falls zerstoert) */
+    struct wl_listener held_buffer_destroy_listener;
     uint32_t configure_serial;
     bool configure_acked;
     bool wants_close; /* xdg_toplevel.close angefordert, wartet auf Client-Reaktion */
@@ -147,6 +151,7 @@ typedef struct compositor_state {
 
     bool needs_present;
     bool flip_in_flight;
+    bool direct_blit_disabled; /* true falls FB_IOCTL_BLIT_DIRECT -EUNSUPPORTED liefert */
 
     /* Accumulated dirty region; expanded by events, reset after each composite.
      * x1 < x0 (INT32_MIN / INT32_MAX) indicates the region is empty. */

@@ -213,6 +213,32 @@ static bool dmabuf_commit_copy(crep_window_t* w, const dmabuf_buffer_t* db, uint
 
 const dmabuf_buffer_t* dmabuf_buffer_from_resource(struct wl_resource* buffer_res);
 
+static void held_buffer_destroy_cb(struct wl_listener* listener, void* data) {
+    (void)data;
+    crep_window_t* w = wl_container_of(listener, w, held_buffer_destroy_listener);
+    wl_list_remove(&w->held_buffer_destroy_listener.link);
+    wl_list_init(&w->held_buffer_destroy_listener.link);
+    w->held_buffer_res = NULL;
+    /* held_shm_buf stays alive via wl_shm_buffer_ref() until next commit or teardown. */
+}
+
+void wayland_window_release_held_buffer(crep_window_t* w, bool send_release) {
+    if (!w) return;
+    if (w->held_buffer_res) {
+        struct wl_resource* res = w->held_buffer_res;
+        wl_list_remove(&w->held_buffer_destroy_listener.link);
+        wl_list_init(&w->held_buffer_destroy_listener.link);
+        w->held_buffer_res = NULL;
+        if (send_release) {
+            wl_buffer_send_release(res);
+        }
+    }
+    if (w->held_shm_buf) {
+        wl_shm_buffer_unref(w->held_shm_buf);
+        w->held_shm_buf = NULL;
+    }
+}
+
 static void wl_surface_iface_commit(struct wl_client* client, struct wl_resource* resource) {
     (void)client;
     ptr_constraints_commit_surface(resource);
@@ -224,11 +250,12 @@ static void wl_surface_iface_commit(struct wl_client* client, struct wl_resource
     if (!w->configure_acked) return;
     if (!w->wl_buffer_res) return;
 
-    struct wl_shm_buffer* shm_buf = wl_shm_buffer_get(w->wl_buffer_res);
-    const dmabuf_buffer_t* dmabuf = shm_buf ? NULL : dmabuf_buffer_from_resource(w->wl_buffer_res);
+    struct wl_resource* new_buf_res = w->wl_buffer_res;
+    struct wl_shm_buffer* shm_buf = wl_shm_buffer_get(new_buf_res);
+    const dmabuf_buffer_t* dmabuf = shm_buf ? NULL : dmabuf_buffer_from_resource(new_buf_res);
 
     if (!shm_buf && !dmabuf) {
-        wl_buffer_send_release(w->wl_buffer_res);
+        wl_buffer_send_release(new_buf_res);
         w->wl_buffer_res = NULL;
         return;
     }
@@ -237,7 +264,23 @@ static void wl_surface_iface_commit(struct wl_client* client, struct wl_resource
     const int32_t bh = shm_buf ? wl_shm_buffer_get_height(shm_buf) : dmabuf->height;
     const int32_t stride = shm_buf ? wl_shm_buffer_get_stride(shm_buf) : (int32_t)dmabuf->stride[0];
 
-    if ((uint32_t)bw != w->content_w || (uint32_t)bh != w->content_h) {
+    if (bw <= 0 || bh <= 0 || stride <= 0) {
+        wl_buffer_send_release(new_buf_res);
+        w->wl_buffer_res = NULL;
+        return;
+    }
+
+    bool shm_zero_copy = false;
+    if (shm_buf) {
+        const uint32_t fmt = wl_shm_buffer_get_format(shm_buf);
+        if ((fmt == WL_SHM_FORMAT_ARGB8888 || fmt == WL_SHM_FORMAT_XRGB8888) &&
+            (stride % 4) == 0 && (stride / 4) >= bw) {
+            shm_zero_copy = true;
+        }
+    }
+
+    const bool size_changed = ((uint32_t)bw != w->content_w || (uint32_t)bh != w->content_h);
+    if (size_changed) {
         dirty_expand_window(w);
         w->content_w = (uint32_t)bw;
         w->content_h = (uint32_t)bh;
@@ -248,38 +291,60 @@ static void wl_surface_iface_commit(struct wl_client* client, struct wl_resource
             w->w = w->content_w + (uint32_t)(g_comp.display_cfg.ssd_border_w * 2);
             w->h = w->content_h + (uint32_t)(g_comp.display_cfg.ssd_titlebar_h + g_comp.display_cfg.ssd_border_w);
         }
-        if (window_resize_shm(w) < 0 || !w->pixels || w->pixels == MAP_FAILED) {
-            printf("[crep] wayland: window_resize_shm fehlgeschlagen (%dx%d)\n", bw, bh);
-            wl_buffer_send_release(w->wl_buffer_res);
-            w->wl_buffer_res = NULL;
-            return;
-        }
-        dirty_expand_window(w); /* Mark new bounds as dirty */
     }
 
     CHRONOS_CP_PHASE("crep.commit", "buf_copy_begin");
-    if (shm_buf) {
-        wl_shm_buffer_begin_access(shm_buf);
-        const uint8_t* src = (const uint8_t*)wl_shm_buffer_get_data(shm_buf);
-        for (uint32_t row = 0; row < w->content_h; row++) {
-            memcpy(&w->pixels[row * w->content_w],
-                   src + (size_t)row * (size_t)stride,
-                   (size_t)w->content_w * sizeof(uint32_t));
+    if (shm_zero_copy) {
+        if (new_buf_res != w->held_buffer_res || shm_buf != w->held_shm_buf) {
+            /* Ref new buffer first before releasing the previous one. */
+            wl_shm_buffer_ref(shm_buf);
+            wayland_window_release_held_buffer(w, true);
+            w->held_shm_buf = shm_buf;
+            w->held_buffer_res = new_buf_res;
+            w->held_buffer_destroy_listener.notify = held_buffer_destroy_cb;
+            wl_resource_add_destroy_listener(new_buf_res, &w->held_buffer_destroy_listener);
         }
-        wl_shm_buffer_end_access(shm_buf);
+        w->wl_buffer_res = NULL;
+        if (size_changed) dirty_expand_window(w);
     } else {
-        const uint32_t buf_id = wl_resource_get_id(w->wl_buffer_res);
-        if (!dmabuf_commit_copy(w, dmabuf, buf_id)) {
-            printf("[crep] wayland: dmabuf_commit_copy fehlgeschlagen (%dx%d)\n", bw, bh);
-            wl_buffer_send_release(w->wl_buffer_res);
-            w->wl_buffer_res = NULL;
-            return;
+        wayland_window_release_held_buffer(w, true);
+
+        const uint32_t expected_fb_size = w->content_w * w->content_h * CREP_BPP;
+        if (size_changed || !w->pixels || w->pixels == MAP_FAILED ||
+            w->mapped_fb_size != expected_fb_size ||
+            w->pixels_w != w->content_w || w->pixels_h != w->content_h) {
+            if (window_resize_shm(w) < 0 || !w->pixels || w->pixels == MAP_FAILED) {
+                printf("[crep] wayland: window_resize_shm fehlgeschlagen (%dx%d)\n", bw, bh);
+                wl_buffer_send_release(new_buf_res);
+                w->wl_buffer_res = NULL;
+                return;
+            }
         }
+        if (size_changed) dirty_expand_window(w);
+
+        if (shm_buf) {
+            wl_shm_buffer_begin_access(shm_buf);
+            const uint8_t* src = (const uint8_t*)wl_shm_buffer_get_data(shm_buf);
+            for (uint32_t row = 0; row < w->content_h; row++) {
+                memcpy(&w->pixels[row * w->content_w],
+                       src + (size_t)row * (size_t)stride,
+                       (size_t)w->content_w * sizeof(uint32_t));
+            }
+            wl_shm_buffer_end_access(shm_buf);
+        } else {
+            const uint32_t buf_id = wl_resource_get_id(new_buf_res);
+            if (!dmabuf_commit_copy(w, dmabuf, buf_id)) {
+                printf("[crep] wayland: dmabuf_commit_copy fehlgeschlagen (%dx%d)\n", bw, bh);
+                wl_buffer_send_release(new_buf_res);
+                w->wl_buffer_res = NULL;
+                return;
+            }
+        }
+
+        wl_buffer_send_release(new_buf_res);
+        w->wl_buffer_res = NULL;
     }
     CHRONOS_CP_PHASE("crep.commit", "buf_copy_end");
-
-    wl_buffer_send_release(w->wl_buffer_res);
-    w->wl_buffer_res = NULL;
 
     const bool first_commit = !w->has_buffer;
     w->has_buffer = true;

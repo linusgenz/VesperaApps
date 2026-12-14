@@ -304,6 +304,7 @@ static void xdg_wm_base_iface_get_xdg_surface(struct wl_client* client, struct w
     w->owner_realm_id = 0;
     wl_list_init(&w->frame_pending);
     wl_list_init(&w->frame_committed);
+    wl_list_init(&w->held_buffer_destroy_listener.link);
 
     struct wl_resource* xdg_surface_res = wl_resource_create(
         client, &xdg_surface_interface, wl_resource_get_version(resource), id

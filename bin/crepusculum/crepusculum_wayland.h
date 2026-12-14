@@ -53,6 +53,8 @@ void wayland_send_frame_callbacks(void);
 
 void wayland_frame_callbacks_detach(crep_window_t* w);
 
+void wayland_window_release_held_buffer(crep_window_t* w, bool send_release);
+
 bool crep_dmabuf_init(struct wl_display* display);
 
 bool crep_keyboard_init(void);
